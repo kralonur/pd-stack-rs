@@ -18,6 +18,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "embassy-futures"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc2d050bdc5c21e0862a89256ed8029ae6c290a93aecefc73084b3002cdebb01"
+
+[[package]]
 name = "embassy-time"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -107,6 +113,16 @@ dependencies = [
  "embassy-time",
  "pd-message",
  "thiserror",
+]
+
+[[package]]
+name = "pd-protocol"
+version = "0.1.0"
+dependencies = [
+ "embassy-futures",
+ "embassy-time",
+ "pd-message",
+ "pd-phy",
 ]
 
 [[package]]

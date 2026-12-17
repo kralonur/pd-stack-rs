@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["pd-message", "pd-phy"]
+members = ["pd-message", "pd-phy", "pd-protocol"]
 
 [workspace.package]
 edition = "2024"
@@ -9,7 +9,9 @@ rust-version = "1.94"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
+embassy-futures = "0.1.2"
 embassy-time = "0.5.2"
 pd-message = { path = "pd-message", version = "0.1.0" }
 pd-phy = { path = "pd-phy", version = "0.1.0" }
+pd-protocol = { path = "pd-protocol", version = "0.1.0" }
 thiserror = { version = "2.0.21", default-features = false }

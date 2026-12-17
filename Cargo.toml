@@ -1,0 +1,13 @@
+[workspace]
+resolver = "3"
+members = ["pd-message"]
+
+[workspace.package]
+edition = "2024"
+# Oldest toolchain the tests have run on.
+rust-version = "1.94"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+pd-message = { path = "pd-message", version = "0.1.0" }
+thiserror = { version = "2.0.21", default-features = false }

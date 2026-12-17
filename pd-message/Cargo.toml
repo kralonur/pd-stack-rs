@@ -1,0 +1,13 @@
+[package]
+name = "pd-message"
+version = "0.1.0"
+description = "USB Power Delivery R3.3 message parsing and encoding, no_std and allocation-free"
+keywords = ["usb-pd", "usb-c", "no_std", "embedded"]
+categories = ["embedded", "hardware-support", "no-std::no-alloc"]
+readme = "../README.md"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true

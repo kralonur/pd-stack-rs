@@ -1,0 +1,15 @@
+[package]
+name = "pd-phy"
+version = "0.1.0"
+description = "Async USB Power Delivery controller interface with software GoodCRC and retry helpers"
+keywords = ["usb-pd", "usb-c", "no_std", "embedded", "async"]
+categories = ["embedded", "hardware-support", "no-std::no-alloc"]
+readme = "../README.md"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+embassy-time.workspace = true
+pd-message.workspace = true
+thiserror.workspace = true

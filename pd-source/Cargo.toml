@@ -1,0 +1,22 @@
+[package]
+name = "pd-source"
+version = "0.1.0"
+description = "Async USB Power Delivery R3.3 source policy engine with PPS, AVS and EPR, no_std and allocation-free"
+keywords = ["usb-pd", "usb-c", "no_std", "embedded", "async"]
+categories = ["embedded", "hardware-support", "no-std::no-alloc"]
+readme = "../README.md"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+embassy-futures.workspace = true
+embassy-time.workspace = true
+pd-message.workspace = true
+pd-phy.workspace = true
+pd-protocol.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+critical-section = { workspace = true, features = ["std"] }
+embassy-time = { workspace = true, features = ["mock-driver", "generic-queue-8"] }

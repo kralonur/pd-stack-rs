@@ -181,6 +181,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "pd-source"
+version = "0.1.0"
+dependencies = [
+ "critical-section",
+ "embassy-futures",
+ "embassy-time",
+ "pd-message",
+ "pd-phy",
+ "pd-protocol",
+ "thiserror",
+]
+
+[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"

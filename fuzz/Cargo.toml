@@ -1,0 +1,63 @@
+[package]
+name = "pd-fuzz"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+critical-section = { workspace = true, features = ["std"], optional = true }
+embassy-time = { workspace = true, features = ["mock-driver", "generic-queue-8"], optional = true }
+libfuzzer-sys = { workspace = true, optional = true }
+pd-drp = { workspace = true, optional = true }
+pd-message.workspace = true
+pd-phy = { workspace = true, optional = true }
+pd-sink = { workspace = true, optional = true }
+pd-source = { workspace = true, optional = true }
+
+[[bin]]
+name = "frames"
+path = "fuzz_targets/frames.rs"
+test = false
+doc = false
+bench = false
+required-features = ["fuzzing"]
+
+[[bin]]
+name = "negotiation"
+path = "fuzz_targets/negotiation.rs"
+test = false
+doc = false
+bench = false
+required-features = ["fuzzing"]
+
+[[bin]]
+name = "source"
+path = "fuzz_targets/source.rs"
+test = false
+doc = false
+bench = false
+required-features = ["fuzzing"]
+
+[[bin]]
+name = "dual"
+path = "fuzz_targets/dual.rs"
+test = false
+doc = false
+bench = false
+required-features = ["fuzzing"]
+
+[features]
+fuzzing = [
+    "dep:libfuzzer-sys",
+    "dep:critical-section",
+    "dep:embassy-time",
+    "dep:pd-drp",
+    "dep:pd-phy",
+    "dep:pd-sink",
+    "dep:pd-source",
+]

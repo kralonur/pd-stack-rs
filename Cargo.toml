@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["pd-message", "pd-phy", "pd-protocol", "pd-sink", "pd-source", "pd-drp"]
+members = ["pd-message", "pd-phy", "pd-protocol", "pd-sink", "pd-source", "pd-drp", "fuzz"]
 
 [workspace.package]
 edition = "2024"
@@ -12,6 +12,7 @@ license = "MIT OR Apache-2.0"
 critical-section = "1.2.0"
 embassy-futures = "0.1.2"
 embassy-time = "0.5.2"
+libfuzzer-sys = "0.4.13"
 pd-drp = { path = "pd-drp", version = "0.1.0" }
 pd-message = { path = "pd-message", version = "0.1.0" }
 pd-phy = { path = "pd-phy", version = "0.1.0" }

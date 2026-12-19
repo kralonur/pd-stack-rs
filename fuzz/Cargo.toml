@@ -9,16 +9,6 @@ publish = false
 [package.metadata]
 cargo-fuzz = true
 
-[dependencies]
-critical-section = { workspace = true, features = ["std"], optional = true }
-embassy-time = { workspace = true, features = ["mock-driver", "generic-queue-8"], optional = true }
-libfuzzer-sys = { workspace = true, optional = true }
-pd-drp = { workspace = true, optional = true }
-pd-message.workspace = true
-pd-phy = { workspace = true, optional = true }
-pd-sink = { workspace = true, optional = true }
-pd-source = { workspace = true, optional = true }
-
 [[bin]]
 name = "frames"
 path = "fuzz_targets/frames.rs"
@@ -61,3 +51,13 @@ fuzzing = [
     "dep:pd-sink",
     "dep:pd-source",
 ]
+
+[dependencies]
+critical-section = { workspace = true, features = ["std"], optional = true }
+embassy-time = { workspace = true, features = ["mock-driver", "generic-queue-8"], optional = true }
+libfuzzer-sys = { workspace = true, optional = true }
+pd-drp = { workspace = true, optional = true }
+pd-message.workspace = true
+pd-phy = { workspace = true, optional = true }
+pd-sink = { workspace = true, optional = true }
+pd-source = { workspace = true, optional = true }

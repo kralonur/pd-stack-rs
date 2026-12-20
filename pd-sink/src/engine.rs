@@ -128,6 +128,7 @@ pub(crate) async fn serve<'c, P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>>(
         rejections: Rejections::None,
         pps_due: Instant::now(),
         fast_swap: FastSwap::Off,
+        ready: Ready::NONE,
     };
     let mut state = match start {
         Start::Attached => State::Startup,
@@ -148,7 +149,9 @@ pub(crate) async fn serve<'c, P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>>(
             }
             return Ok((engine.port.suspend(), handover));
         }
-        engine.port.link.contract = match state.contract() {
+        // An exchange that was cut off leaves a due retry as it was.
+        let retry = engine.ready.retry;
+        engine.port.link.contract = match engine.contract(state) {
             (_, None) => Contract::Default,
             (Mode::Spr, Some(_)) => Contract::Spr,
             // EPR mode always starts with an existing SPR contract.
@@ -160,14 +163,17 @@ pub(crate) async fn serve<'c, P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>>(
             State::Startup | State::Waiting(..) | State::Recovering(..) => {
                 engine.wait_caps(state).await
             }
-            State::Ready(ready) => engine.ready(ready).await,
+            State::Ready => engine.ready().await,
             State::Leaving(_) => Ok(state),
         };
         // The chunk state machines pass intervening SOP traffic back to the PE.
         while let Err(Fault::Intervening(frame)) = result {
             engine.event(Event::Interrupted);
             result = match state {
-                State::Ready(ready) => engine.incoming(ready, frame).await,
+                State::Ready => {
+                    engine.ready.retry = retry;
+                    engine.incoming(frame).await
+                }
                 // A different message cannot replace an incomplete EPR
                 // advertisement or restart SinkWaitCapTimer (§9.2.4.3).
                 _ => Err(Fault::Protocol),
@@ -197,6 +203,9 @@ struct Engine<'c, 'a, P, Dpm: Policy, S> {
     // unrelated traffic, which can keep an otherwise idle PPS session busy.
     pps_due: Instant,
     fast_swap: FastSwap,
+    /// The Explicit Contract, meaningful only in [`State::Ready`]. It lives here
+    /// because passing it through every step costs a lot of code.
+    ready: Ready,
 }
 
 /// Preparations for a Fast Role Swap, in every Explicit Contract with a
@@ -253,19 +262,10 @@ enum State {
     /// Waiting for capabilities after Soft_Reset. A further protocol error
     /// before the negotiation completes requires Hard Reset (§7.1.1).
     Recovering(Mode, Option<Request>),
-    Ready(Ready),
+    /// With [`Engine::ready`] in force.
+    Ready,
     /// Hand the connection over to the other half of a dual-role port.
     Leaving(Handover),
-}
-
-impl State {
-    fn contract(self) -> (Mode, Option<Request>) {
-        match self {
-            Self::Startup | Self::Leaving(_) => (Mode::Spr, None),
-            Self::Waiting(mode, previous) | Self::Recovering(mode, previous) => (mode, previous),
-            Self::Ready(ready) => (ready.source.mode(), Some(ready.active)),
-        }
-    }
 }
 
 /// A Reject forbids repeating that RDO (§§7.9.2, 7.30.3). After a second
@@ -296,7 +296,13 @@ struct Ready {
 }
 
 impl Ready {
-    fn allows(self, command: Command, rejected: Rejections) -> bool {
+    const NONE: Self = Self {
+        source: Capabilities::NONE,
+        active: Request::NONE,
+        retry: None,
+    };
+
+    fn allows(&self, command: Command, rejected: Rejections) -> bool {
         match command {
             Command::Request(request) => {
                 rejected.allows(request)
@@ -354,13 +360,21 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
         self.port.host.policy.event(event);
     }
 
-    fn deferred(&mut self, ready: Ready) -> State {
+    fn contract(&self, state: State) -> (Mode, Option<Request>) {
+        match state {
+            State::Startup | State::Leaving(_) => (Mode::Spr, None),
+            State::Waiting(mode, previous) | State::Recovering(mode, previous) => (mode, previous),
+            State::Ready => (self.ready.source.mode(), Some(self.ready.active)),
+        }
+    }
+
+    fn deferred(&mut self) -> State {
         self.port.link.ams_after = Instant::now() + timers::REPEAT;
-        State::Ready(ready)
+        State::Ready
     }
 
     async fn wait_caps(&mut self, state: State) -> Result<State, Fault<P::Error>> {
-        let (mode, previous) = state.contract();
+        let (mode, previous) = self.contract(state);
         // Only startup waits from VBUS presence. Reject/Wait before the
         // first contract, Soft_Reset and EPR entry/exit all have a GoodCRC.
         let since = match state {
@@ -535,11 +549,12 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
                 {
                     self.fast_swap = FastSwap::Ask;
                 }
-                Ok(State::Ready(Ready {
+                self.ready = Ready {
                     source,
                     active: request,
                     retry: None,
-                }))
+                };
+                Ok(State::Ready)
             }
             Ok(c @ (C::Wait | C::Reject)) => {
                 // Start the local holdoff even before the first contract. A
@@ -567,11 +582,12 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
                 }
                 let retry =
                     (wait && self.port.host.policy.retry_after_wait(request)).then_some(request);
-                Ok(State::Ready(Ready {
+                self.ready = Ready {
                     source,
                     active,
                     retry,
-                }))
+                };
+                Ok(State::Ready)
             }
             Err(e) => Err(e),
             _ => Err(Fault::Protocol),
@@ -579,30 +595,30 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
     }
 
     /// Respond to source traffic even during tSinkRequest or while Rp is SinkTxNG.
-    async fn ready(&mut self, ready: Ready) -> Result<State, Fault<P::Error>> {
+    async fn ready(&mut self) -> Result<State, Fault<P::Error>> {
         let keep_alive = |engine: &Self| {
-            (ready.source.mode() == Mode::Epr)
+            (engine.ready.source.mode() == Mode::Epr)
                 .then(|| engine.port.link.last_sop + timers::KEEP_ALIVE)
         };
         let ams_after = self.port.link.ams_after;
-        if ready.retry.is_some() || Instant::now() < ams_after {
+        if self.ready.retry.is_some() || Instant::now() < ams_after {
             // If it was the plug that refused, the source may wait for a sign of
             // life before that.
             let until = keep_alive(self).map_or(ams_after, |at| at.min(ams_after));
             match self.port.wait_idle(until).await {
                 Err(Fault::Timeout) => {}
-                frame => return self.incoming(ready, frame?).await,
+                frame => return self.incoming(frame?).await,
             }
             if Instant::now() < ams_after {
-                return self.initiate(ready, Task::Maintain).await;
+                return self.initiate(Task::Maintain).await;
             }
-            if let Some(request) = ready.retry {
-                return self.initiate(ready, Task::Retry(request)).await;
+            if let Some(request) = self.ready.retry {
+                return self.initiate(Task::Retry(request)).await;
             }
         }
         let maintain = if let Some(at) = keep_alive(self) {
             Some(at)
-        } else if matches!(ready.active.pdo(), SourcePdo::Pps(_)) {
+        } else if matches!(self.ready.active.pdo(), SourcePdo::Pps(_)) {
             Some(self.pps_due)
         } else {
             None
@@ -628,7 +644,7 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
                 }
             };
             match select3(port.link.idle_frame(), periodic.as_mut(), next).await {
-                Either3::First(frame) => return self.incoming(ready, frame?).await,
+                Either3::First(frame) => return self.incoming(frame?).await,
                 Either3::Second(()) => {
                     // Keeping the contract alive comes first.
                     let now = Instant::now();
@@ -637,24 +653,22 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
                     } else {
                         Task::FastSwap
                     };
-                    return self.initiate(ready, task).await;
+                    return self.initiate(task).await;
                 }
                 Either3::Third(command)
-                    if ready.allows(command, self.rejections) && self.can_ask(command) =>
+                    if self.ready.allows(command, self.rejections) && self.can_ask(command) =>
                 {
-                    return self.initiate(ready, Task::Command(command)).await;
+                    return self.initiate(Task::Command(command)).await;
                 }
                 Either3::Third(command) => self.port.refuse(command),
             }
         }
     }
 
-    async fn initiate(&mut self, mut ready: Ready, task: Task) -> Result<State, Fault<P::Error>> {
+    async fn initiate(&mut self, task: Task) -> Result<State, Fault<P::Error>> {
         let command = task.command();
-        // If a message of the source comes first, a retry stays due.
-        let unsent = ready;
         if let Task::Retry(_) = task {
-            ready.retry = None;
+            self.ready.retry = None;
         }
         if command == Some(Command::HardReset) {
             return Err(Fault::HardRequested);
@@ -676,10 +690,10 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
         }
         match self.arbitrate(command).await {
             Ok(true) => {}
-            Ok(false) => return Ok(State::Ready(ready)),
+            Ok(false) => return Ok(State::Ready),
             Err(Fault::Intervening(frame)) => {
                 self.displaced(task);
-                return self.incoming(unsent, frame).await;
+                return self.incoming(frame).await;
             }
             Err(fault) => {
                 self.failed(command);
@@ -689,52 +703,66 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
         let result = match task {
             // A rejected change may have reassigned the position of the active
             // PPS object.
-            Task::Maintain if ready.source.mode() == Mode::Epr => self.keep_alive(ready).await,
-            Task::Maintain if ready.allows(Command::Request(ready.active), self.rejections) => {
-                self.negotiate(ready.source, Some(ready.active), ready.active, StartAms)
-                    .await
+            Task::Maintain if self.ready.source.mode() == Mode::Epr => self.keep_alive().await,
+            Task::Maintain
+                if self
+                    .ready
+                    .allows(Command::Request(self.ready.active), self.rejections) =>
+            {
+                self.negotiate(
+                    self.ready.source,
+                    Some(self.ready.active),
+                    self.ready.active,
+                    StartAms,
+                )
+                .await
             }
-            Task::Maintain => self.query(ready, Command::GetSourceCapabilities).await,
-            Task::FastSwap => self.prepare_fast_swap(ready).await,
-            Task::Command(Command::SendAlert(alert)) => self.send_alert(ready, alert).await,
+            Task::Maintain => self.query(Command::GetSourceCapabilities).await,
+            Task::FastSwap => self.prepare_fast_swap().await,
+            Task::Command(Command::SendAlert(alert)) => self.send_alert(alert).await,
             Task::Command(Command::SwapVconn) => match self.port.swap_vconn(StartAms).await {
-                Ok(answer) => self.swapped(ready, answer).await,
+                Ok(answer) => self.swapped(answer).await,
                 Err(fault) => Err(fault),
             },
             Task::Command(Command::SwapDataRole) => match self.port.swap_data(StartAms).await {
-                Ok(answer) => self.swapped(ready, answer).await,
+                Ok(answer) => self.swapped(answer).await,
                 Err(fault) => Err(fault),
             },
             Task::Command(Command::SwapPowerRole) => match self.port.swap_power(StartAms).await {
                 Ok(Answer::Got(true)) => self.leave().await,
-                Ok(answer) => self.swapped(ready, answer).await,
+                Ok(answer) => self.swapped(answer).await,
                 Err(fault) => Err(fault),
             },
             Task::Command(
                 command @ (Command::Mode(_) | Command::EnterUsb(..) | Command::SendPayload(..)),
-            ) => self.command_usb(ready, command).await,
+            ) => self.command_usb(command).await,
             Task::Command(Command::ResetData) => match self.port.reset_data(StartAms).await {
-                Ok(true) => Ok(State::Ready(ready)),
+                Ok(true) => Ok(State::Ready),
                 Ok(false) => {
                     self.event(Event::NotSupported);
-                    Ok(self.deferred(ready))
+                    Ok(self.deferred())
                 }
                 Err(fault) => Err(fault),
             },
             Task::Retry(request) | Task::Command(Command::Request(request)) => {
-                self.negotiate(ready.source, Some(ready.active), request, StartAms)
-                    .await
+                self.negotiate(
+                    self.ready.source,
+                    Some(self.ready.active),
+                    request,
+                    StartAms,
+                )
+                .await
             }
-            Task::Command(Command::EnterEpr) => self.enter(ready).await,
+            Task::Command(Command::EnterEpr) => self.enter().await,
             Task::Command(Command::ExitEpr) => self
                 .port
                 .link
                 .data(D::EprMode, &[EprModeObject::new(Action::Exit).0], StartAms)
                 .await
-                .map(|()| self.exit(ready)),
+                .map(|()| self.exit()),
             Task::Command(command) => match command.query() {
-                Some(query) => self.ask(ready, command, query).await,
-                None => self.query(ready, command).await,
+                Some(query) => self.ask(command, query).await,
+                None => self.query(command).await,
             },
         };
         match result {
@@ -748,15 +776,15 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
                         frame => return Err(Fault::Intervening(frame?)),
                     }
                 }
-                Ok(State::Ready(ready))
+                Ok(State::Ready)
             }
             Err(Fault::Displaced(frame)) => {
                 self.displaced(task);
-                self.incoming(unsent, frame).await
+                self.incoming(frame).await
             }
             Err(Fault::Discarded) => {
                 self.displaced(task);
-                self.read_displacing(unsent).await
+                self.read_displacing().await
             }
             other => other,
         }
@@ -765,18 +793,19 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
     /// The PHY retained the incoming frame that displaced our message. Read it
     /// before the policy can repeat its command: the driver may need a moment, and
     /// discards everything until then.
-    async fn read_displacing(&mut self, ready: Ready) -> Result<State, Fault<P::Error>> {
+    async fn read_displacing(&mut self) -> Result<State, Fault<P::Error>> {
         let until = Instant::now() + timers::EARLY_ANSWER;
         match self.port.wait_frame(until, Receive::Sop).await {
-            Err(Fault::Timeout) => Ok(State::Ready(ready)),
-            frame => self.incoming(ready, frame?).await,
+            Err(Fault::Timeout) => Ok(State::Ready),
+            frame => self.incoming(frame?).await,
         }
     }
 
     /// An incoming message was faster. Only a retry is repeated later.
     fn displaced(&mut self, task: Task) {
-        if !matches!(task, Task::Retry(_)) {
-            self.interrupted(task.command());
+        match task {
+            Task::Retry(request) => self.ready.retry = Some(request),
+            _ => self.interrupted(task.command()),
         }
     }
 
@@ -821,11 +850,7 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
         Ok(true)
     }
 
-    async fn send_alert(
-        &mut self,
-        ready: Ready,
-        alert: SinkAlert,
-    ) -> Result<State, Fault<P::Error>> {
+    async fn send_alert(&mut self, alert: SinkAlert) -> Result<State, Fault<P::Error>> {
         let event = alert.alert();
         let button = match alert {
             SinkAlert::POWER_BUTTON_PRESS => Some(true),
@@ -834,7 +859,7 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
         };
         if button == Some(self.button_down) || !self.port.can_alert(event) {
             self.event(Event::InvalidCommand);
-            return Ok(State::Ready(ready));
+            return Ok(State::Ready);
         }
         self.port.link.data(D::Alert, &[event.0], StartAms).await?;
         if let Some(down) = button {
@@ -843,54 +868,45 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
         self.event(Event::AlertSent(alert));
         if !self.port.alerted(event).await? {
             self.event(Event::NotSupported);
-            return Ok(self.deferred(ready));
+            return Ok(self.deferred());
         }
         self.event(Event::AlertFinished);
-        Ok(State::Ready(ready))
+        Ok(State::Ready)
     }
 
     // A query timeout returns us to Ready. The same poll may have dequeued
     // a new source AMS: service it, unlike a reply that is merely late.
-    async fn timed_out(
-        &mut self,
-        ready: Ready,
-        late: Option<Frame>,
-    ) -> Result<State, Fault<P::Error>> {
+    async fn timed_out(&mut self, late: Option<Frame>) -> Result<State, Fault<P::Error>> {
         self.event(Event::QueryTimeout);
         match late {
-            None => Ok(State::Ready(ready)),
+            None => Ok(State::Ready),
             Some(
                 Frame::Complete(Packet::Extended(X::EprSourceCapabilities))
                 | Frame::More(X::EprSourceCapabilities, _),
-            ) if ready.source.mode() == Mode::Spr => Ok(State::Ready(ready)),
-            Some(frame) => self.incoming(ready, frame).await,
+            ) if self.ready.source.mode() == Mode::Spr => Ok(State::Ready),
+            Some(frame) => self.incoming(frame).await,
         }
     }
 
     /// Queries whose answer never changes the contract.
-    async fn ask(
-        &mut self,
-        ready: Ready,
-        command: Command,
-        query: Query,
-    ) -> Result<State, Fault<P::Error>> {
+    async fn ask(&mut self, command: Command, query: Query) -> Result<State, Fault<P::Error>> {
         let answer = match query.target() {
             None => self.port.ask(query, StartAms).await?,
             Some(DiscoveryTarget::Partner) => self.port.ask_partner(query, StartAms).await?,
             Some(DiscoveryTarget::Cable) => {
                 let plug = query.plug();
                 if !self.prepare_plug(command, plug).await? {
-                    return Ok(State::Ready(ready));
+                    return Ok(State::Ready);
                 }
                 match self.port.ask_cable(query, StartAms).await {
-                    Err(Fault::CableProtocol) => return self.recover_plug(ready, plug).await,
+                    Err(Fault::CableProtocol) => return self.recover_plug(plug).await,
                     answer => answer?,
                 }
             }
         };
         let event = match answer {
             Answer::Got(reply) => reply.into(),
-            Answer::Timeout(late) => return self.timed_out(ready, late).await,
+            Answer::Timeout(late) => return self.timed_out(late).await,
             Answer::NotSupported => Event::NotSupported,
             Answer::Rejected => Event::Rejected,
         };
@@ -899,8 +915,8 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
             self.learn_fast_swap(words).await?;
         }
         Ok(match event {
-            Event::NotSupported | Event::Rejected => self.deferred(ready),
-            _ => State::Ready(ready),
+            Event::NotSupported | Event::Rejected => self.deferred(),
+            _ => State::Ready,
         })
     }
 
@@ -930,11 +946,7 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
     }
 
     /// What the partner or a plug is to do with the USB pins, and payloads.
-    async fn command_usb(
-        &mut self,
-        ready: Ready,
-        command: Command,
-    ) -> Result<State, Fault<P::Error>> {
+    async fn command_usb(&mut self, command: Command) -> Result<State, Fault<P::Error>> {
         let plug = match command {
             Command::Mode(mode) => mode.plug(),
             Command::EnterUsb(target, _) | Command::SendPayload(target, _) => target.plug(),
@@ -943,7 +955,7 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
         if let Some(plug) = plug
             && !self.prepare_plug(command, plug).await?
         {
-            return Ok(State::Ready(ready));
+            return Ok(State::Ready);
         }
         let result = match command {
             Command::Mode(mode) => self.port.command_mode(mode, StartAms).await,
@@ -956,11 +968,11 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
             _ => Ok(true),
         };
         match (result, plug) {
-            (Err(Fault::CableProtocol), Some(plug)) => self.recover_plug(ready, plug).await,
+            (Err(Fault::CableProtocol), Some(plug)) => self.recover_plug(plug).await,
             (result, _) => Ok(if result? {
-                State::Ready(ready)
+                State::Ready
             } else {
-                self.deferred(ready)
+                self.deferred()
             }),
         }
     }
@@ -978,24 +990,20 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
     /// An exchange with the plug has failed: only that plug is reset (§9.2.26.2.4).
     /// If a message of the source comes first, that is left for the next exchange,
     /// and the failure is not reported again.
-    async fn recover_plug(
-        &mut self,
-        ready: Ready,
-        plug: CablePlug,
-    ) -> Result<State, Fault<P::Error>> {
+    async fn recover_plug(&mut self, plug: CablePlug) -> Result<State, Fault<P::Error>> {
         self.event(Event::Interrupted);
         match self.sync_cable(plug, Normal).await {
-            Ok(_) => Ok(State::Ready(ready)),
-            Err(Fault::Intervening(frame)) => self.incoming(ready, frame).await,
-            Err(Fault::Discarded) => self.read_displacing(ready).await,
+            Ok(_) => Ok(State::Ready),
+            Err(Fault::Intervening(frame)) => self.incoming(frame).await,
+            Err(Fault::Discarded) => self.read_displacing().await,
             Err(fault) => Err(fault),
         }
     }
 
     /// Source capabilities, evaluated or only inspected.
-    async fn query(&mut self, ready: Ready, command: Command) -> Result<State, Fault<P::Error>> {
+    async fn query(&mut self, command: Command) -> Result<State, Fault<P::Error>> {
         let epr = command == Command::GetEprOffer
-            || (command == Command::GetSourceCapabilities && ready.source.mode() == Mode::Epr);
+            || (command == Command::GetSourceCapabilities && self.ready.source.mode() == Mode::Epr);
         if epr {
             self.port
                 .link
@@ -1006,7 +1014,9 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
             // With a withdrawn or rejected PPS setting, this query is
             // maintenance. Avoid a busy loop if the source never replies.
             if command == Command::GetSourceCapabilities
-                && !ready.allows(Command::Request(ready.active), self.rejections)
+                && !self
+                    .ready
+                    .allows(Command::Request(self.ready.active), self.rejections)
             {
                 self.pps_due = self.port.link.last_sop + timers::PPS_REFRESH;
             }
@@ -1020,20 +1030,20 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
         let block = epr.then_some(X::EprSourceCapabilities);
         let packet = match self.port.answer(expected, block, epr).await? {
             Answer::Got(packet) => packet,
-            Answer::Timeout(late) => return self.timed_out(ready, late).await,
+            Answer::Timeout(late) => return self.timed_out(late).await,
             Answer::Rejected => {
                 self.event(Event::Rejected);
-                return Ok(self.deferred(ready));
+                return Ok(self.deferred());
             }
             Answer::NotSupported => {
                 self.event(Event::NotSupported);
-                return Ok(self.deferred(ready));
+                return Ok(self.deferred());
             }
         };
         let event = match (command, packet) {
             (Command::GetSourceCapabilities, packet) => {
                 return self
-                    .evaluate(ready.source.mode(), Some(ready.active), packet)
+                    .evaluate(self.ready.source.mode(), Some(self.ready.active), packet)
                     .await;
             }
             (Command::GetSprOffer, Packet::Data(D::SourceCapabilities, words)) => {
@@ -1045,25 +1055,21 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
             _ => return Err(Fault::Protocol),
         };
         self.event(event);
-        Ok(State::Ready(ready))
+        Ok(State::Ready)
     }
 
     /// What the partner said to a request for a role swap.
-    async fn swapped(
-        &mut self,
-        ready: Ready,
-        answer: Answer<bool>,
-    ) -> Result<State, Fault<P::Error>> {
+    async fn swapped(&mut self, answer: Answer<bool>) -> Result<State, Fault<P::Error>> {
         let refusal = match answer {
-            Answer::Got(true) => return Ok(State::Ready(ready)),
+            Answer::Got(true) => return Ok(State::Ready),
             Answer::Got(false) => Event::Wait,
             Answer::Rejected => Event::Rejected,
             Answer::NotSupported => Event::NotSupported,
             Answer::Timeout(None) => Event::QueryTimeout,
-            Answer::Timeout(late) => return self.timed_out(ready, late).await,
+            Answer::Timeout(late) => return self.timed_out(late).await,
         };
         self.event(refusal);
-        Ok(self.deferred(ready))
+        Ok(self.deferred())
     }
 
     /// The power role swap was accepted. Its first step stops the watch for the
@@ -1075,34 +1081,34 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
 
     // ---- Fast Role Swap (§10.2) ----
 
-    async fn prepare_fast_swap(&mut self, ready: Ready) -> Result<State, Fault<P::Error>> {
+    async fn prepare_fast_swap(&mut self) -> Result<State, Fault<P::Error>> {
         if let FastSwap::Vconn(_) = self.fast_swap {
             // The source may have given VCONN away meanwhile.
             if self.port.link.vconn {
                 self.arm().await?;
-                return Ok(State::Ready(ready));
+                return Ok(State::Ready);
             }
             let again = FastSwap::Vconn(Instant::now() + timers::VCONN_WAIT);
             match self.port.swap_vconn(StartAms).await? {
                 Answer::Got(true) => self.arm().await?,
                 Answer::NotSupported | Answer::Rejected => {
                     self.arm().await?;
-                    return Ok(self.deferred(ready));
+                    return Ok(self.deferred());
                 }
                 Answer::Got(false) => {
                     self.fast_swap = again;
-                    return Ok(self.deferred(ready));
+                    return Ok(self.deferred());
                 }
                 Answer::Timeout(None) => self.fast_swap = again,
                 Answer::Timeout(Some(frame)) => {
                     self.fast_swap = again;
-                    return self.incoming(ready, frame).await;
+                    return self.incoming(frame).await;
                 }
             }
-            return Ok(State::Ready(ready));
+            return Ok(State::Ready);
         }
         let command = Command::GetSinkCapabilities;
-        let result = self.ask(ready, command, Query::SinkCapabilities).await;
+        let result = self.ask(command, Query::SinkCapabilities).await;
         // Without an answer there is no Fast Role Swap. Ask only once.
         let sent = !matches!(&result, Err(fault) if fault.unsent());
         if sent && matches!(self.fast_swap, FastSwap::Ask) {
@@ -1193,7 +1199,7 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
         }
     }
 
-    async fn enter(&mut self, ready: Ready) -> Result<State, Fault<P::Error>> {
+    async fn enter(&mut self) -> Result<State, Fault<P::Error>> {
         let enter = Action::Enter {
             operational_pdp_w: self.config.extended.epr_pdp_w[1],
         };
@@ -1209,7 +1215,7 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
         {
             Packet::Control(C::NotSupported) => {
                 self.event(Event::NotSupported);
-                return Ok(self.deferred(ready));
+                return Ok(self.deferred());
             }
             Packet::Data(D::EprMode, words)
                 if epr_action(words.as_slice()) == Some(Action::EnterAcknowledged) => {}
@@ -1224,7 +1230,7 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
                 Packet::Data(D::EprMode, words) => match epr_action(words.as_slice()) {
                     Some(Action::EnterSucceeded) => {
                         self.event(Event::EnteredEpr);
-                        return Ok(State::Waiting(Mode::Epr, Some(ready.active)));
+                        return Ok(State::Waiting(Mode::Epr, Some(self.ready.active)));
                     }
                     Some(Action::EnterFailed(reason)) => {
                         // Table 6.28: ignore a reserved reason, not the failure.
@@ -1233,7 +1239,7 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
                             known => known,
                         };
                         self.event(Event::EnterFailed(reason));
-                        return Ok(State::Ready(ready));
+                        return Ok(State::Ready);
                     }
                     _ => return Err(Fault::Protocol),
                 },
@@ -1242,16 +1248,16 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
         }
     }
 
-    fn exit(&mut self, ready: Ready) -> State {
+    fn exit(&mut self) -> State {
         self.event(Event::ExitedEpr);
-        State::Waiting(Mode::Spr, Some(ready.active.after_epr_exit()))
+        State::Waiting(Mode::Spr, Some(self.ready.active.after_epr_exit()))
     }
 
-    async fn keep_alive(&mut self, ready: Ready) -> Result<State, Fault<P::Error>> {
+    async fn keep_alive(&mut self) -> Result<State, Fault<P::Error>> {
         // An acknowledged duplicate or ignored SOP frame can refresh the
         // idle timer without waking Ready, even during arbitration (§7.31.18.2).
         if Instant::now() < self.port.link.last_sop + timers::KEEP_ALIVE {
-            return Ok(State::Ready(ready));
+            return Ok(State::Ready);
         }
         self.port
             .link
@@ -1275,30 +1281,30 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
             return Err(Fault::Protocol);
         }
         self.port.complete(frame, None).await?;
-        Ok(State::Ready(ready))
+        Ok(State::Ready)
     }
 
-    async fn incoming(&mut self, mut ready: Ready, frame: Frame) -> Result<State, Fault<P::Error>> {
+    async fn incoming(&mut self, frame: Frame) -> Result<State, Fault<P::Error>> {
         if frame.from_plug() {
             return Ok(if self.port.incoming_from_plug(frame).await? {
-                State::Ready(ready)
+                State::Ready
             } else {
-                self.deferred(ready)
+                self.deferred()
             });
         }
         let packet = self.port.complete(frame, None).await?;
         // PD 2.0 §6.5.5.1 stops the automatic retry on another message.
         // Ping and duplicates were already filtered by the protocol layer.
         if self.port.link.revision() == SpecRevision::Rev2 {
-            ready.retry = None;
+            self.ready.retry = None;
         }
         let Some(packet) = self.port.respond(packet).await? else {
-            return Ok(State::Ready(ready));
+            return Ok(State::Ready);
         };
         match packet {
             Packet::Data(D::SourceCapabilities, _) | Packet::Extended(X::EprSourceCapabilities) => {
                 return self
-                    .evaluate(ready.source.mode(), Some(ready.active), packet)
+                    .evaluate(self.ready.source.mode(), Some(self.ready.active), packet)
                     .await;
             }
             Packet::Control(C::GetSinkCap) => {
@@ -1350,7 +1356,7 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
             Packet::Control(C::DataResetComplete) if self.port.can_reset_data() => {
                 return Err(Fault::Protocol);
             }
-            Packet::Control(C::PrSwap) if ready.source.mode() == Mode::Epr => {
+            Packet::Control(C::PrSwap) if self.ready.source.mode() == Mode::Epr => {
                 self.port.link.control(C::Reject, Normal).await?
             }
             Packet::Control(C::PrSwap) if S::DUAL_ROLE => {
@@ -1360,8 +1366,8 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
                 }
             }
             Packet::Data(D::EprMode, words) => match epr_action(words.as_slice()) {
-                Some(Action::Exit) if ready.source.mode() == Mode::Epr => {
-                    return Ok(self.exit(ready));
+                Some(Action::Exit) if self.ready.source.mode() == Mode::Epr => {
+                    return Ok(self.exit());
                 }
                 Some(Action::Invalid(_)) => {}
                 _ if self.config.epr.is_empty() => self.port.unsupported().await?,
@@ -1402,14 +1408,14 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
                 self.event(Event::Alert(alert))
             }
             Packet::Data(D::Bist, words) => {
-                if matches!(ready.active.pdo(), SourcePdo::Fixed(p) if p.is_vsafe5v()) {
+                if matches!(self.ready.active.pdo(), SourcePdo::Fixed(p) if p.is_vsafe5v()) {
                     self.port.bist(words.as_slice()[0] >> 28).await?;
                 }
             }
             // The late answer to a vendor message, a payload or an Alert.
             Packet::Control(C::NotSupported) if self.port.link.revision() == SpecRevision::Rev3 => {
                 self.event(Event::NotSupported);
-                return Ok(self.deferred(ready));
+                return Ok(self.deferred());
             }
             Packet::Control(C::Accept | C::Wait | C::Reject | C::PsRdy)
             | Packet::Data(D::SinkCapabilities, _) => return Err(Fault::Protocol),
@@ -1427,7 +1433,7 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
             ) if self.port.link.revision() == SpecRevision::Rev3 => return Err(Fault::Protocol),
             _ => self.port.unsupported().await?,
         }
-        Ok(State::Ready(ready))
+        Ok(State::Ready)
     }
 
     async fn recover(
@@ -1453,7 +1459,7 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
             self.event(Event::SoftReset);
             match self.port.soft_reset(received).await {
                 Ok(()) => {
-                    let (mode, previous) = state.contract();
+                    let (mode, previous) = self.contract(state);
                     return Ok(State::Recovering(mode, previous));
                 }
                 Err(e) => fault = e.escalate(),

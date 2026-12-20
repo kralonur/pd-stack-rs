@@ -263,6 +263,12 @@ pub struct Request {
 }
 
 impl Request {
+    pub(crate) const NONE: Self = Self {
+        mode: Mode::Spr,
+        pdo: SourcePdo::Fixed(SourceFixed(0)),
+        rdo: Rdo(0),
+    };
+
     pub fn mode(self) -> Mode {
         self.mode
     }
@@ -373,6 +379,20 @@ pub struct Capabilities {
 }
 
 impl Capabilities {
+    pub(crate) const NONE: Self = Self {
+        mode: Mode::Spr,
+        revision: SpecRevision::Rev2,
+        raw: [0; MAX_PDOS],
+        flags: RequestFlags {
+            capability_mismatch: false,
+            usb_communications_capable: false,
+            no_usb_suspend: false,
+            unchunked_extended_messages: false,
+            epr_capable: false,
+        },
+        max_pdp: Milliwatts(0),
+    };
+
     pub(crate) fn new(
         mode: Mode,
         revision: SpecRevision,

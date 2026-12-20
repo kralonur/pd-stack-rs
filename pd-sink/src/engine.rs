@@ -21,7 +21,7 @@ use pd_phy::TxMode::{self, Normal, StartAms};
 use pd_phy::{Roles, SinkPhy, TxError};
 use pd_protocol::{
     Answer, CablePlug, Connection, Contract, DiscoveryTarget, Exchange, Fault, Frame, Handover,
-    MAX_PDOS, Packet, Phase, Query, Receive, Start, epr_pdos,
+    Kept, MAX_PDOS, Packet, Phase, Query, Receive, Start, epr_pdos,
 };
 
 use crate::dual::{Setup, SinkOnly, SourceHalf};
@@ -167,12 +167,12 @@ pub(crate) async fn serve<'c, P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>>(
             State::Leaving(_) => Ok(state),
         };
         // The chunk state machines pass intervening SOP traffic back to the PE.
-        while let Err(Fault::Intervening(frame)) = result {
+        while let Err(Fault::Intervening(kept)) = result {
             engine.event(Event::Interrupted);
             result = match state {
                 State::Ready => {
                     engine.ready.retry = retry;
-                    engine.incoming(frame).await
+                    engine.serve_kept(kept).await
                 }
                 // A different message cannot replace an incomplete EPR
                 // advertisement or restart SinkWaitCapTimer (§9.2.4.3).
@@ -475,7 +475,9 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
         let until = Instant::now() + timers::EARLY_ANSWER;
         match self.port.wait_frame(until, Receive::Sop).await {
             Ok(Frame::Complete(Packet::Control(c @ (C::Accept | C::Reject | C::Wait)))) => Ok(c),
-            Ok(frame) if displaced && mode == StartAms => Err(Fault::Displaced(frame)),
+            Ok(frame) if displaced && mode == StartAms => {
+                Err(Fault::Displaced(self.port.link.keep(frame)))
+            }
             Ok(_) => Err(Fault::Protocol),
             Err(Fault::Timeout) => Err(fault),
             Err(e) => Err(e),
@@ -684,16 +686,16 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
             if Instant::now() < ready_at {
                 match self.port.wait_frame(ready_at, Receive::Sop).await {
                     Err(Fault::Timeout) => {}
-                    frame => return Err(Fault::Intervening(frame?)),
+                    frame => return Err(Fault::Intervening(self.port.link.keep(frame?))),
                 }
             }
         }
         match self.arbitrate(command).await {
             Ok(true) => {}
             Ok(false) => return Ok(State::Ready),
-            Err(Fault::Intervening(frame)) => {
+            Err(Fault::Intervening(kept)) => {
                 self.displaced(task);
-                return self.incoming(frame).await;
+                return self.serve_kept(kept).await;
             }
             Err(fault) => {
                 self.failed(command);
@@ -773,14 +775,14 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
                 if command.is_none() {
                     match self.port.wait_idle(Instant::now() + timers::CHECK_RP).await {
                         Err(Fault::Timeout) => {}
-                        frame => return Err(Fault::Intervening(frame?)),
+                        frame => return Err(Fault::Intervening(self.port.link.keep(frame?))),
                     }
                 }
                 Ok(State::Ready)
             }
-            Err(Fault::Displaced(frame)) => {
+            Err(Fault::Displaced(kept)) => {
                 self.displaced(task);
-                self.incoming(frame).await
+                self.serve_kept(kept).await
             }
             Err(Fault::Discarded) => {
                 self.displaced(task);
@@ -844,7 +846,7 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
             let check = deadline.min(now + timers::CHECK_RP);
             match self.port.wait_idle(check).await {
                 Err(Fault::Timeout) => {}
-                frame => return Err(Fault::Intervening(frame?)),
+                frame => return Err(Fault::Intervening(self.port.link.keep(frame?))),
             }
         }
         Ok(true)
@@ -876,9 +878,9 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
 
     // A query timeout returns us to Ready. The same poll may have dequeued
     // a new source AMS: service it, unlike a reply that is merely late.
-    async fn timed_out(&mut self, late: Option<Frame>) -> Result<State, Fault<P::Error>> {
+    async fn timed_out(&mut self, late: Option<Kept>) -> Result<State, Fault<P::Error>> {
         self.event(Event::QueryTimeout);
-        match late {
+        match late.map(|kept| self.port.link.kept(kept)) {
             None => Ok(State::Ready),
             Some(
                 Frame::Complete(Packet::Extended(X::EprSourceCapabilities))
@@ -994,7 +996,7 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
         self.event(Event::Interrupted);
         match self.sync_cable(plug, Normal).await {
             Ok(_) => Ok(State::Ready),
-            Err(Fault::Intervening(frame)) => self.incoming(frame).await,
+            Err(Fault::Intervening(kept)) => self.serve_kept(kept).await,
             Err(Fault::Discarded) => self.read_displacing().await,
             Err(fault) => Err(fault),
         }
@@ -1100,9 +1102,9 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
                     return Ok(self.deferred());
                 }
                 Answer::Timeout(None) => self.fast_swap = again,
-                Answer::Timeout(Some(frame)) => {
+                Answer::Timeout(Some(kept)) => {
                     self.fast_swap = again;
-                    return self.incoming(frame).await;
+                    return self.serve_kept(kept).await;
                 }
             }
             return Ok(State::Ready);
@@ -1282,6 +1284,11 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
         }
         self.port.complete(frame, None).await?;
         Ok(State::Ready)
+    }
+
+    /// Serve a message that displaced something.
+    async fn serve_kept(&mut self, kept: Kept) -> Result<State, Fault<P::Error>> {
+        self.incoming(self.port.link.kept(kept)).await
     }
 
     async fn incoming(&mut self, frame: Frame) -> Result<State, Fault<P::Error>> {

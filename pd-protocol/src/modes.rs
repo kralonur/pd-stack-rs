@@ -597,7 +597,7 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
             }
             Ok(Frame::Cable(..) | Frame::CableMore(..)) => Err(Fault::CableProtocol),
             Err(Fault::Timeout) => Ok(()),
-            Ok(frame) => Err(Fault::Intervening(frame)),
+            Ok(frame) => Err(Fault::Intervening(self.link.keep(frame))),
             Err(e) => Err(e),
         }
     }
@@ -644,13 +644,13 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
                 Ok(Frame::Complete(Packet::Control(C::NotSupported))) if lost.is_none() => {
                     Ok(Err(ModeError::NotSupported))
                 }
-                Ok(frame) if lost.is_some() => Err(Fault::Displaced(frame)),
+                Ok(frame) if lost.is_some() => Err(Fault::Displaced(self.link.keep(frame))),
                 // Too late for an answer, so this starts something new. For
                 // Enter Mode see Figure 9.84, note 3.
                 Ok(frame)
                     if self.link.last_sop >= until || request.command() == Command::EnterMode =>
                 {
-                    Err(Fault::Intervening(frame))
+                    Err(Fault::Intervening(self.link.keep(frame)))
                 }
                 Ok(frame) => Err(self.link.unexpected(frame)),
                 Err(Fault::Timeout) => lost.map_or(Ok(Err(ModeError::Timeout)), Err),
@@ -682,7 +682,7 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
             }
             Ok(Frame::CableMore(..)) => Err(Fault::CableProtocol),
             Err(Fault::Timeout) => Ok(Err(ModeError::Timeout)),
-            Ok(frame) => Err(Fault::Intervening(frame)),
+            Ok(frame) => Err(Fault::Intervening(self.link.keep(frame))),
             Err(e) => Err(e),
         }
     }

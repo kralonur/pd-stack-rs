@@ -102,7 +102,7 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
                 Answer::Timeout(late) => (UsbAnswer::Timeout, late),
             };
             self.host.notify(Notice::EnterUsb(target, answer));
-            return late.map_or(Ok(!refused(answer)), |frame| Err(Fault::Intervening(frame)));
+            return late.map_or(Ok(!refused(answer)), |kept| Err(Fault::Intervening(kept)));
         };
         self.link
             .send_cable(plug, CableTx::EnterUsb(request), mode)
@@ -124,7 +124,7 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
             }
             Ok(Frame::Cable(..) | Frame::CableMore(..)) => return Err(Fault::CableProtocol),
             Err(Fault::Timeout) => UsbAnswer::Timeout,
-            Ok(frame) => return Err(Fault::Intervening(frame)),
+            Ok(frame) => return Err(Fault::Intervening(self.link.keep(frame))),
             Err(e) => return Err(e),
         };
         self.host.notify(Notice::EnterUsb(target, answer));

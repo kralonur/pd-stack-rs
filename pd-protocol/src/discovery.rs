@@ -412,7 +412,9 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
                     .ok_or(Fault::Protocol)
             }
             // Too late for an answer, so this starts something new.
-            Ok(frame) if self.link.last_sop >= until => Err(Fault::Intervening(frame)),
+            Ok(frame) if self.link.last_sop >= until => {
+                Err(Fault::Intervening(self.link.keep(frame)))
+            }
             Ok(frame) => Err(self.link.unexpected(frame)),
             Err(e) => Err(e),
         }
@@ -457,7 +459,7 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
             Ok(Frame::Cable(..) | Frame::CableMore(..)) | Err(Fault::CableProtocol) => {
                 failed(self, CableSyncError::InvalidResponse)
             }
-            Ok(frame) => Err(Fault::Intervening(frame)),
+            Ok(frame) => Err(Fault::Intervening(self.link.keep(frame))),
             Err(e) => Err(e),
         }
     }
@@ -541,7 +543,7 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
                 }
                 Err(Fault::Timeout) if number != 0 => return Err(Fault::CableProtocol),
                 Err(Fault::Timeout) => return Ok(Answer::Timeout(None)),
-                Ok(frame) => return Err(Fault::Intervening(frame)),
+                Ok(frame) => return Err(Fault::Intervening(self.link.keep(frame))),
                 Err(e) => return Err(e),
             }
         };

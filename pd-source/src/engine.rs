@@ -21,8 +21,8 @@ use pd_message::vdm::{CableIdentity, PortIdentity, SvidModes};
 use pd_phy::TxMode::Normal;
 use pd_phy::{Roles, Rp, SourcePhy, TxError};
 use pd_protocol::{
-    Answer, Cable, Connection, Contract, DiscoveryTarget, Exchange, Fault, Frame, Handover, Packet,
-    Phase, Receive, Start,
+    Answer, Cable, Connection, Contract, DiscoveryTarget, Exchange, Fault, Frame, Handover, Kept,
+    Packet, Phase, Receive, Start,
 };
 
 use crate::dual::{Setup, SinkHalf, SourceOnly};
@@ -180,10 +180,10 @@ pub(crate) async fn serve<'c, P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<
             State::Leaving(_) => Ok(state),
         };
         // The chunk and discovery exchanges pass intervening SOP traffic back.
-        while let Err(Stop::Fault(Fault::Intervening(frame))) = result {
+        while let Err(Stop::Fault(Fault::Intervening(kept))) = result {
             result = if engine.session.active.is_some() {
                 engine.event(Event::Interrupted);
-                engine.incoming(frame).await
+                engine.serve_kept(kept).await
             } else {
                 // §9.2.5.1.1: without an Explicit Contract this is an error.
                 Err(Fault::Protocol.into())
@@ -416,12 +416,23 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
 
     /// Wait for a moment without traffic from the partner.
     async fn quiet_until(&mut self, until: Instant) -> Result<(), Fault<P::Error>> {
-        silence(self.port.wait_frame(until, Receive::Sop).await)
+        let waited = self.port.wait_frame(until, Receive::Sop).await;
+        self.silence(waited)
     }
 
     /// The same between two exchanges, where a plug may answer as well.
     async fn idle_until(&mut self, until: Instant) -> Result<(), Fault<P::Error>> {
-        silence(self.port.wait_idle(until).await)
+        let waited = self.port.wait_idle(until).await;
+        self.silence(waited)
+    }
+
+    /// The outcome of a wait in which nothing should happen.
+    fn silence(&mut self, waited: Result<Frame, Fault<P::Error>>) -> Result<(), Fault<P::Error>> {
+        match waited {
+            Err(Fault::Timeout) => Ok(()),
+            Ok(frame) => Err(Fault::Intervening(self.port.link.keep(frame))),
+            Err(e) => Err(e),
+        }
     }
 
     // ---- Offering ----
@@ -812,7 +823,7 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
             // If it was the plug that refused, the sink may be silent for longer.
             let until = self.watchdog().map_or(ams_after, |at| at.min(ams_after));
             return match self.idle_until(until).await {
-                Err(Fault::Intervening(frame)) => self.incoming(frame).await,
+                Err(Fault::Intervening(kept)) => self.serve_kept(kept).await,
                 Err(fault) => Err(fault.into()),
                 Ok(()) if self.sink_is_silent() => Err(Fault::HardRequired.into()),
                 Ok(()) => Ok(State::Ready),
@@ -928,7 +939,7 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
         if let Err(fault) = ready {
             self.postpone(task);
             return match fault {
-                Fault::Intervening(frame) => self.incoming(frame).await,
+                Fault::Intervening(kept) => self.serve_kept(kept).await,
                 fault => Err(fault.into()),
             };
         }
@@ -1004,9 +1015,9 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
             self.session.served = self.port.link.last_sop;
         }
         let result = match result {
-            Err(Stop::Fault(Fault::Displaced(frame))) => {
+            Err(Stop::Fault(Fault::Displaced(kept))) => {
                 self.postpone(task);
-                return self.incoming(frame).await;
+                return self.serve_kept(kept).await;
             }
             other => other,
         };
@@ -1016,7 +1027,7 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
         // An incoming frame displaced our first message; `receive` returns it.
         self.postpone(task);
         match self.quiet_until(Instant::now() + timers::RESPONSE).await {
-            Err(Fault::Intervening(frame)) => self.incoming(frame).await,
+            Err(Fault::Intervening(kept)) => self.serve_kept(kept).await,
             result => {
                 result?;
                 Ok(State::Ready)
@@ -1095,8 +1106,8 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
             }
             Answer::Timeout(late) => {
                 self.event(Event::QueryTimeout);
-                if let Some(frame) = late {
-                    return within_ams(self.incoming(frame).await);
+                if let Some(kept) = late {
+                    return within_ams(self.serve_kept(kept).await);
                 }
             }
         }
@@ -1115,7 +1126,7 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
         self.session.review = true;
         match result? {
             got @ Answer::Got(_) => return self.finish(got).await,
-            Answer::Timeout(Some(frame)) => return self.incoming(frame).await,
+            Answer::Timeout(Some(kept)) => return self.serve_kept(kept).await,
             Answer::Timeout(None) => {}
             Answer::NotSupported | Answer::Rejected => self.hold_off(),
         }
@@ -1240,7 +1251,7 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
                     return Ok(State::Ready);
                 }
                 // The command itself was not sent, so it can wait.
-                Err(Fault::Intervening(frame)) => return Err(Fault::Displaced(frame).into()),
+                Err(Fault::Intervening(kept)) => return Err(Fault::Displaced(kept).into()),
                 Err(fault) => {
                     if !fault.unsent() {
                         self.port.failed(command);
@@ -1265,7 +1276,7 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
                 match self.sync_cable(plug).await {
                     Ok(_) | Err(Fault::Discarded) => {}
                     // The failure is not reported again.
-                    Err(Fault::Intervening(frame)) => return self.incoming(frame).await,
+                    Err(Fault::Intervening(kept)) => return self.serve_kept(kept).await,
                     Err(e) => return Err(e.during_ams().into()),
                 }
             }
@@ -1490,6 +1501,11 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
     }
 
     // ---- The sink's requests ----
+
+    /// Serve a message that displaced something.
+    async fn serve_kept(&mut self, kept: Kept) -> Outcome<P::Error, S::Error> {
+        self.incoming(self.port.link.kept(kept)).await
+    }
 
     async fn incoming(&mut self, frame: Frame) -> Outcome<P::Error, S::Error> {
         if frame.from_plug() {
@@ -1786,15 +1802,6 @@ fn within_ams<P, S>(result: Outcome<P, S>) -> Outcome<P, S> {
     })
 }
 
-/// The outcome of a wait in which nothing should happen.
-fn silence<E>(waited: Result<Frame, Fault<E>>) -> Result<(), Fault<E>> {
-    match waited {
-        Err(Fault::Timeout) => Ok(()),
-        Ok(frame) => Err(Fault::Intervening(frame)),
-        Err(e) => Err(e),
-    }
-}
-
 /// What the partner said to a request for a swap, if it refused.
 fn refusal<E>(answer: Answer<bool>) -> Result<Option<Event>, Fault<E>> {
     Ok(Some(match answer {
@@ -1803,7 +1810,7 @@ fn refusal<E>(answer: Answer<bool>) -> Result<Option<Event>, Fault<E>> {
         Answer::Rejected => Event::Rejected,
         Answer::NotSupported => Event::NotSupported,
         Answer::Timeout(None) => Event::QueryTimeout,
-        Answer::Timeout(Some(frame)) => return Err(Fault::Intervening(frame)),
+        Answer::Timeout(Some(kept)) => return Err(Fault::Intervening(kept)),
     }))
 }
 

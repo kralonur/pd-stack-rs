@@ -47,9 +47,9 @@ pub enum Fault<E> {
     /// A malformed SOP′ response must not reset the SOP partner.
     CableProtocol,
     /// SOP traffic that displaced an exchange (§9.1.2.1.2.6, §9.1.2.1.3.9).
-    Intervening(Frame),
+    Intervening(Kept),
     /// The same, but it displaced the first message, which can be sent again.
-    Displaced(Frame),
+    Displaced(Kept),
     SoftReceived(SpecRevision),
     HardReceived,
     HardRequired,
@@ -126,7 +126,7 @@ impl<E> From<message::EncodeError> for Fault<E> {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub enum Packet {
     Control(C),
     Data(D, Objects),
@@ -162,7 +162,7 @@ impl Crossed {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub enum Frame {
     Complete(Packet),
     More(X, u8),
@@ -172,6 +172,11 @@ pub enum Frame {
     CableMore(X, u8),
     CableChunkRequest(X, u8),
 }
+
+/// Stands for a frame that [`Link::keep`] has put aside. Every step between the
+/// exchange that it displaced and the engine passes this on, so it is small.
+#[derive(Debug)]
+pub struct Kept(());
 
 impl Frame {
     pub fn from_plug(&self) -> bool {
@@ -486,6 +491,9 @@ pub struct Link<'a, P> {
     /// Cable-only traffic must not extend the source's watchdog (§7.31.18).
     pub last_sop: Instant,
     pub last_cable: Instant,
+    /// The frame behind the latest [`Kept`]. There is only ever one: it ends the
+    /// exchange that it displaced.
+    kept: Frame,
     revision: Option<SpecRevision>,
     /// None until the initial Source_Capabilities / Request exchange.
     pub unchunked: Option<bool>,
@@ -526,6 +534,7 @@ impl<'a, P: Phy> Link<'a, P> {
             epoch: Instant::MIN,
             last_sop: Instant::MIN,
             last_cable: Instant::MIN,
+            kept: Frame::ChunkRequest(X::ExtendedControl, 0),
             revision: None,
             unchunked: None,
             tx_id: 0,
@@ -680,12 +689,23 @@ impl<'a, P: Phy> Link<'a, P> {
         self.answer_by.is_some_and(|at| Instant::now() >= at)
     }
 
+    /// Put a frame aside that the engine has to serve.
+    pub fn keep(&mut self, frame: Frame) -> Kept {
+        self.kept = frame;
+        Kept(())
+    }
+
+    /// The frame that was put aside.
+    pub fn kept(&self, _: Kept) -> Frame {
+        self.kept
+    }
+
     /// What a message means that comes instead of the answer to a structured
     /// VDM. PD 2.0 lets the partner interrupt such an exchange (§6.4.4.2), but
     /// PD 3.x does not (Table 7.1).
-    pub(crate) fn unexpected(&self, frame: Frame) -> Fault<P::Error> {
+    pub(crate) fn unexpected(&mut self, frame: Frame) -> Fault<P::Error> {
         if self.revision() == SpecRevision::Rev2 || self.may_cross(&frame) {
-            Fault::Intervening(frame)
+            Fault::Intervening(self.keep(frame))
         } else {
             Fault::Protocol
         }
@@ -1443,7 +1463,7 @@ impl<'a, P: Phy> Link<'a, P> {
             if expected_chunk != 0
                 && !matches!(msg.body, Body::Extended { header, .. } if header.chunk_number() == expected_chunk)
             {
-                return Err(Fault::Intervening(frame));
+                return Err(Fault::Intervening(self.keep(frame)));
             }
             return Ok(frame);
         }

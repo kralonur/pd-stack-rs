@@ -118,7 +118,7 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
                 self.give_status().await.map_err(Fault::during_ams)?;
             }
             Err(Fault::Timeout) => {}
-            Ok(frame) => return Err(Fault::Intervening(frame)),
+            Ok(frame) => return Err(Fault::Intervening(self.link.keep(frame))),
             Err(e) => return Err(e),
         }
         Ok(true)

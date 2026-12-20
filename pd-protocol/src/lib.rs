@@ -20,7 +20,9 @@ mod usb;
 pub use discovery::{epr_pdos, vconn_fault};
 pub use dual::{Connection, Handover, Start, SwapDecision};
 pub use exchange::{Answer, Exchange, Host, Notice, Promise, Urgent};
-pub use link::{Cable, CableTx, Contract, Discovery, Fault, Frame, Link, Packet, Phase, Receive};
+pub use link::{
+    Cable, CableTx, Contract, Discovery, Fault, Frame, Kept, Link, Packet, Phase, Receive,
+};
 pub use modes::{
     AltMode, MAX_ACTIVE_MODES, ModeCommand, ModeDecision, ModeEntry, ModeError, ModeEvent,
     ModeTarget, SvidCommand, VdmAnswer, VendorAnswer, VendorMessage,

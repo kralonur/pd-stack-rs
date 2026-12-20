@@ -13,7 +13,7 @@ use pd_message::vdm::{IDENTITY_OBJECTS, SvdmVersion, SvidModes, VdmHeader};
 use pd_message::{DataRole, MAX_FRAME_LEN, SpecRevision};
 use pd_phy::{Phy, RxError, TxError, TxMode};
 
-use crate::link::{Contract, Crossed, Fault, Frame, Link, Packet, Receive};
+use crate::link::{Contract, Crossed, Fault, Frame, Kept, Link, Packet, Receive};
 use crate::modes::{
     ActiveModes, AltMode, ModeDecision, ModeError, ModeEvent, ModeTarget, VdmAnswer, VendorAnswer,
     VendorMessage,
@@ -134,7 +134,7 @@ pub enum Answer<T> {
     NotSupported,
     Rejected,
     /// Nothing in time. A late frame that starts a new AMS still needs service.
-    Timeout(Option<Frame>),
+    Timeout(Option<Kept>),
 }
 
 /// A [`Link`] together with the policy that owns it. An engine takes it over
@@ -294,7 +294,7 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
                 Ok(Answer::Got(packet))
             }
             Ok(Frame::Complete(Packet::Control(C::Reject))) => Ok(Answer::Rejected),
-            Ok(frame) => Err(Fault::Displaced(frame)),
+            Ok(frame) => Err(Fault::Displaced(self.link.keep(frame))),
             Err(Fault::Timeout) => Err(fault),
             Err(e) => Err(e),
         }
@@ -311,7 +311,9 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
         let at = match frame {
             ref frame if frame.from_plug() => self.link.last_cable,
             // An intervening SOP message is not subject to a plug's deadline.
-            _ if matches!(expected, Receive::Cable(..)) => return Err(Fault::Intervening(frame)),
+            _ if matches!(expected, Receive::Cable(..)) => {
+                return Err(Fault::Intervening(self.link.keep(frame)));
+            }
             _ => self.link.last_sop,
         };
         if at >= until {
@@ -367,7 +369,7 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
         let deadline = self.link.response_deadline();
         match self.wait_frame(deadline, expected).await {
             Ok(frame) if self.link.last_sop >= deadline => Ok(Answer::Timeout(
-                (!self.link.is_reply(&frame)).then_some(frame),
+                (!self.link.is_reply(&frame)).then(|| self.link.keep(frame)),
             )),
             Err(Fault::Timeout) => Ok(Answer::Timeout(None)),
             Ok(Frame::Complete(Packet::Control(C::Reject))) if may_reject => Ok(Answer::Rejected),
@@ -377,7 +379,7 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
                 Ok(Answer::NotSupported)
             }
             Ok(frame) if !may_reject && self.link.may_cross(&frame) => {
-                Ok(Answer::Timeout(Some(frame)))
+                Ok(Answer::Timeout(Some(self.link.keep(frame))))
             }
             Ok(Frame::More(kind, _)) if Some(kind) != block => Err(Fault::Protocol),
             other => Ok(Answer::Got(self.complete(other?, None).await?)),
@@ -414,7 +416,7 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
                     Ok(Frame::ChunkRequest(k, n))
                         if k == kind && n == number && self.link.last_sop < deadline => {}
                     Ok(Frame::ChunkRequest(..)) => return Err(Fault::Protocol),
-                    Ok(other) => return Err(Fault::Intervening(other)),
+                    Ok(other) => return Err(Fault::Intervening(self.link.keep(other))),
                 }
             }
             let data = match block {

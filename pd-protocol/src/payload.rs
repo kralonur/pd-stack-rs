@@ -139,7 +139,7 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
                     Err(Fault::Timeout) => return Err(Fault::CableProtocol),
                     Err(e) => return Err(e),
                     Ok(frame) if frame.from_plug() => return Err(Fault::CableProtocol),
-                    Ok(frame) => return Err(Fault::Intervening(frame)),
+                    Ok(frame) => return Err(Fault::Intervening(self.link.keep(frame))),
                 }
             }
             let data = self.host.payload(target, kind);
@@ -225,7 +225,7 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
                     let until = Instant::now() + timers::EARLY_ANSWER;
                     return match self.wait_frame(until, Receive::Sop).await {
                         Err(Fault::Timeout) => Ok(true),
-                        frame => Err(Fault::Intervening(frame?)),
+                        frame => Err(Fault::Intervening(self.link.keep(frame?))),
                     };
                 }
                 sent => sent?,
@@ -250,7 +250,7 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
                 Ok(true)
             }
             frame if frame.from_plug() => Err(Fault::CableProtocol),
-            frame => Err(Fault::Intervening(frame)),
+            frame => Err(Fault::Intervening(self.link.keep(frame))),
         }
     }
 }

@@ -1,4 +1,4 @@
-# usbpd-sink-rs
+# pd-stack-rs
 
 A USB Power Delivery stack for sinks, sources and dual-role ports, targeting
 **USB PD Release 3.3, Version 1.0**, with fallback to PD 2.0. SPR, PPS, AVS and

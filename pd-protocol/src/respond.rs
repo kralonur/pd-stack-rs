@@ -4,6 +4,7 @@
 use pd_message::SpecRevision;
 use pd_message::country::{CountryCodes, CountryInfo};
 use pd_message::header::{ControlType as C, DataType as D, ExtendedType as X};
+use pd_message::message::Objects;
 use pd_message::status::{
     Alert, BatteryCapabilities, BatterySnapshot, BatteryStatus, ManufacturerInfo, Revision, Status,
 };
@@ -12,37 +13,71 @@ use pd_phy::{Phy, TxMode::Normal};
 
 use crate::exchange::{Exchange, Host, Notice};
 use crate::link::{Fault, Frame, Packet, Receive};
+use crate::modes::{AltMode, ModeEvent};
 use crate::payload::PayloadKind;
+use crate::query::EprBlock;
+
+/// What a port says to a message. [`Exchange::answer_with`] sends them all: every
+/// other place that sends something would cost a lot of code.
+#[derive(Debug)]
+pub enum Response {
+    /// There is nothing to say, or it has been said.
+    None,
+    /// A Reject in PD 2.0.
+    Unsupported,
+    Control(C),
+    Data(D, Objects),
+    Extended(X, EprBlock),
+    /// The policy learns that the partner has got it.
+    Status(Status),
+    /// A page of SVIDs, and where the next one starts.
+    Svids(Objects, usize),
+    /// The ACK for a mode that this port has entered.
+    Entered(Objects, AltMode),
+}
+
+impl Response {
+    /// Up to seven objects.
+    pub fn data(kind: D, words: &[u32]) -> Self {
+        Self::Data(kind, Objects::new(words).unwrap_or_default())
+    }
+
+    /// Up to 44 bytes.
+    pub fn extended(kind: X, data: &[u8]) -> Self {
+        let mut block = [0; _];
+        let len = data.len().min(block.len());
+        block[..len].copy_from_slice(&data[..len]);
+        Self::Extended(kind, (block, len))
+    }
+}
 
 impl<P: Phy, H: Host> Exchange<'_, P, H> {
     /// Answer a request that does not depend on the power role. Returns the
     /// packet if it is not one of those.
     pub async fn respond(&mut self, packet: Packet) -> Result<Option<Packet>, Fault<P::Error>> {
         let rev3 = self.link.revision() == SpecRevision::Rev3;
-        match packet {
+        let response = match packet {
             // New data and extended types are not PD 2.0 AMSs (§6.7.1).
             Packet::Data(D::Alert | D::EprMode | D::GetCountryInfo) | Packet::Extended(_)
                 if !rev3 =>
             {
-                self.unsupported().await?
+                Response::Unsupported
             }
             Packet::Control(C::GetRevision) if rev3 => {
-                self.link
-                    .data(D::Revision, &[Revision::R3_3_V1_0.0], Normal)
-                    .await?
+                Response::data(D::Revision, &[Revision::R3_3_V1_0.0])
             }
-            Packet::Control(C::GetStatus) if rev3 => self.give_status().await?,
-            Packet::Control(C::GetCountryCodes) if rev3 => self.give_country_codes().await?,
+            Packet::Control(C::GetStatus) if rev3 => self.give_status(),
+            Packet::Control(C::GetCountryCodes) if rev3 => self.give_country_codes(),
             Packet::Data(D::GetCountryInfo) => {
                 let &[request] = self.link.words() else {
                     return Err(Fault::Protocol);
                 };
-                self.give_country_info(request).await?
+                self.give_country_info(request)
             }
             Packet::Extended(kind @ (X::GetBatteryCap | X::GetBatteryStatus)) => {
-                self.give_battery(kind).await?
+                self.give_battery(kind)?
             }
-            Packet::Extended(X::GetManufacturerInfo) => self.give_manufacturer().await?,
+            Packet::Extended(X::GetManufacturerInfo) => self.give_manufacturer()?,
             Packet::Data(D::VendorDefined) => self.incoming_vdm().await?,
             Packet::Extended(message) => match PayloadKind::from_type(message) {
                 Some(kind) => self.incoming_payload(kind).await?,
@@ -50,22 +85,56 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
             },
             // A DFP never receives it (Table 7.4).
             Packet::Data(D::EnterUsb) if rev3 && !self.link.is_dfp() => {
-                self.incoming_enter_usb().await?
+                self.incoming_enter_usb()?
             }
             other => return Ok(Some(other)),
-        }
+        };
+        self.answer_with(response).await?;
         Ok(None)
     }
 
-    pub async fn unsupported(&mut self) -> Result<(), Fault<P::Error>> {
-        if self.link.too_late() {
-            return Ok(());
-        }
-        let response = match self.link.revision() {
-            SpecRevision::Rev2 => C::Reject,
-            SpecRevision::Rev3 => C::NotSupported,
+    pub async fn answer_with(&mut self, response: Response) -> Result<(), Fault<P::Error>> {
+        let sent = match &response {
+            Response::None => return Ok(()),
+            Response::Unsupported if self.link.too_late() => return Ok(()),
+            Response::Unsupported | Response::Control(_) => {
+                let kind = match (&response, self.link.revision()) {
+                    (Response::Control(kind), _) => *kind,
+                    (_, SpecRevision::Rev2) => C::Reject,
+                    (_, SpecRevision::Rev3) => C::NotSupported,
+                };
+                self.link.control(kind, Normal).await
+            }
+            Response::Data(_, words) | Response::Svids(words, _) | Response::Entered(words, _) => {
+                let kind = match response {
+                    Response::Data(kind, _) => kind,
+                    _ => D::VendorDefined,
+                };
+                self.link.data(kind, words.as_slice(), Normal).await
+            }
+            Response::Extended(..) | Response::Status(_) => {
+                let (kind, block) = match &response {
+                    Response::Extended(kind, (block, len)) => (*kind, &block[..*len]),
+                    Response::Status(status) => (X::Status, status.as_bytes()),
+                    _ => return Ok(()),
+                };
+                self.extended(kind, block).await
+            }
         };
-        self.link.control(response, Normal).await
+        match response {
+            Response::Status(status) if sent.is_ok() => {
+                self.host.notify(Notice::StatusSent(status));
+            }
+            Response::Svids(_, next) if sent.is_ok() => self.svid_page = next,
+            // A lost GoodCRC does not undo it: the DFP has most likely seen the
+            // ACK, and if not, it may enter or exit the mode again.
+            Response::Entered(_, mode) => {
+                self.modes.insert(mode);
+                self.mode_event(ModeEvent::Entered(mode));
+            }
+            _ => {}
+        }
+        sent
     }
 
     /// The policy's snapshot, unless it contradicts the advertised batteries.
@@ -100,7 +169,7 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
     /// partner does not support Alert.
     pub async fn alerted(&mut self, alert: Alert) -> Result<bool, Fault<P::Error>> {
         let deadline = self.link.response_deadline();
-        match self.wait_frame(deadline, Receive::Sop).await {
+        let response = match self.wait_frame(deadline, Receive::Sop).await {
             Ok(Frame::Complete(Packet::Control(C::NotSupported)))
                 if self.link.last_sop < deadline =>
             {
@@ -109,46 +178,39 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
             Ok(Frame::Complete(Packet::Extended(X::GetBatteryStatus)))
                 if alert.battery_status_change() =>
             {
-                self.give_battery(X::GetBatteryStatus)
-                    .await
-                    .map_err(Fault::during_ams)?;
+                self.give_battery(X::GetBatteryStatus)?
             }
-            Ok(Frame::Complete(Packet::Control(C::GetStatus))) => {
-                self.give_status().await.map_err(Fault::during_ams)?;
-            }
-            Err(Fault::Timeout) => {}
+            Ok(Frame::Complete(Packet::Control(C::GetStatus))) => self.give_status(),
+            Err(Fault::Timeout) => Response::None,
             Ok(frame) => return Err(Fault::Intervening(self.link.keep(frame))),
             Err(e) => return Err(e),
-        }
+        };
+        (self.answer_with(response).await).map_err(Fault::during_ams)?;
         Ok(true)
     }
 
-    async fn give_status(&mut self) -> Result<(), Fault<P::Error>> {
-        let Some(status) = self.local_status() else {
-            return self.unsupported().await;
-        };
-        self.extended(X::Status, status.as_bytes()).await?;
-        self.host.notify(Notice::StatusSent(status));
-        Ok(())
+    fn give_status(&self) -> Response {
+        self.local_status()
+            .map_or(Response::Unsupported, Response::Status)
     }
 
-    async fn give_battery(&mut self, kind: X) -> Result<(), Fault<P::Error>> {
+    fn give_battery(&self, kind: X) -> Result<Response, Fault<P::Error>> {
         // Ignore appended fields (§6.5), never substitute slot zero for a missing reference.
         let index = *self.link.block().first().ok_or(Fault::Protocol)?;
         let battery = self.host.battery(index);
-        if kind == X::GetBatteryStatus {
+        Ok(if kind == X::GetBatteryStatus {
             let status = battery.map_or(BatteryStatus::INVALID_REFERENCE, BatterySnapshot::status);
-            self.link.data(D::BatteryStatus, &[status.0], Normal).await
+            Response::data(D::BatteryStatus, &[status.0])
         } else {
             let block = battery.map_or(
                 BatteryCapabilities::INVALID_REFERENCE,
                 BatterySnapshot::capabilities,
             );
-            self.extended(X::BatteryCapabilities, &block).await
-        }
+            Response::extended(X::BatteryCapabilities, &block)
+        })
     }
 
-    async fn give_manufacturer(&mut self) -> Result<(), Fault<P::Error>> {
+    fn give_manufacturer(&self) -> Result<Response, Fault<P::Error>> {
         // Table 6.65: target zero ignores the reference; target one uses a battery slot.
         let info = match self.link.block() {
             [0, _, ..] => Some(self.host.manufacturer()),
@@ -159,54 +221,47 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
             [_, _, ..] => None,
             _ => return Err(Fault::Protocol),
         };
-        if let Some(info) = info {
-            let (block, len) = info.to_block();
-            self.extended(X::ManufacturerInfo, &block[..len]).await
-        } else {
-            self.extended(X::ManufacturerInfo, ManufacturerInfo::NOT_SUPPORTED)
-                .await
+        let block = info.map(ManufacturerInfo::to_block);
+        let block = match &block {
+            Some((block, len)) => &block[..*len],
+            None => ManufacturerInfo::NOT_SUPPORTED,
+        };
+        Ok(Response::extended(X::ManufacturerInfo, block))
+    }
+
+    fn give_country_codes(&self) -> Response {
+        match CountryCodes::new(self.host.country_info()) {
+            Some(codes) => Response::extended(X::CountryCodes, codes.as_bytes()),
+            None => Response::Unsupported,
         }
     }
 
-    async fn give_country_codes(&mut self) -> Result<(), Fault<P::Error>> {
-        let Some(codes) = CountryCodes::new(self.host.country_info()) else {
-            return self.unsupported().await;
-        };
-        self.extended(X::CountryCodes, codes.as_bytes()).await
-    }
-
-    async fn give_country_info(&mut self, request: u32) -> Result<(), Fault<P::Error>> {
+    fn give_country_info(&self, request: u32) -> Response {
         let countries = self.host.country_info();
         if countries.is_empty() {
-            return self.unsupported().await;
+            return Response::Unsupported;
         }
         // CCDO B15…0 are reserved (Table 6.26).
         let code = &request.to_be_bytes()[..2];
-        if let Some(info) = countries
-            .iter()
-            .find(|info| info.code().bytes() == code)
-            .copied()
-        {
-            self.extended(X::CountryInfo, info.as_bytes()).await
-        } else {
-            self.extended(X::CountryInfo, &CountryInfo::unsupported(request))
-                .await
+        match countries.iter().find(|info| info.code().bytes() == code) {
+            Some(info) => Response::extended(X::CountryInfo, info.as_bytes()),
+            None => Response::extended(X::CountryInfo, &CountryInfo::unsupported(request)),
         }
     }
 
-    async fn incoming_vdm(&mut self) -> Result<(), Fault<P::Error>> {
+    async fn incoming_vdm(&mut self) -> Result<Response, Fault<P::Error>> {
         let objects = self.link.words;
         let words = objects.as_slice();
         let header = VdmHeader(words[0]);
         if !header.is_structured() {
-            return self.incoming_vendor(objects).await;
+            return Ok(self.incoming_vendor(objects));
         }
         if header.command_type() != CommandType::Req {
-            return Ok(());
+            return Ok(Response::None);
         }
         if header.command() == Command::Attention {
             self.incoming_attention(header, &words[1..]);
-            return Ok(());
+            return Ok(Response::None);
         }
         let version = if self.link.revision() == SpecRevision::Rev2 {
             SvdmVersion::V1_0
@@ -223,7 +278,7 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
             // PD 2.0 Table 6-41: a DFP never acknowledges.
             let answers = self.link.revision() != SpecRevision::Rev2 || !self.link.is_dfp();
             if answers && let Some((ack, len)) = self.host.identity(version) {
-                return self.link.data(D::VendorDefined, &ack[..len], Normal).await;
+                return Ok(Response::data(D::VendorDefined, &ack[..len]));
             }
         }
         self.incoming_mode(header, &words[1..], version).await

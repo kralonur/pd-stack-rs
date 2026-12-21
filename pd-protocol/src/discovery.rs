@@ -22,6 +22,7 @@ use pd_phy::{Phy, TxError};
 use crate::exchange::{Answer, Exchange, Host, Notice};
 use crate::link::{Cable, CableTx, Discovery, Due, Fault, Frame, Packet, Phase, Receive};
 use crate::modes::ModeTarget;
+use crate::respond::Response;
 use crate::{
     CablePlug, CableSyncError, DiscoveryTarget as Target, MAX_PDOS, Query, Reply, Svids, timers,
 };
@@ -168,7 +169,7 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
     }
 
     /// Every port answers DR_Swap, even one with a fixed role (§7.12.1).
-    pub async fn incoming_data_swap(&mut self) -> Result<(), Fault<P::Error>> {
+    pub async fn incoming_data_swap(&mut self) -> Result<Response, Fault<P::Error>> {
         let wanted = if self.link.is_dfp() {
             DataRole::Ufp
         } else {
@@ -179,14 +180,15 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
             return Err(Fault::HardRequired);
         }
         if !P::DATA_ROLE_SWAP || !self.host.accept_data_role(wanted) {
-            return self.link.control(C::Reject, Normal).await;
+            return Ok(Response::Control(C::Reject));
         }
         // The DFP has to exit the cable's modes before it accepts.
         if self.any_modes() {
-            return self.link.control(C::Wait, Normal).await;
+            return Ok(Response::Control(C::Wait));
         }
         self.link.control(C::Accept, Normal).await?;
-        self.change_data_role().await
+        self.change_data_role().await?;
+        Ok(Response::None)
     }
 
     async fn change_data_role(&mut self) -> Result<(), Fault<P::Error>> {

@@ -11,6 +11,7 @@ use pd_phy::TxMode::{self, Normal};
 
 use crate::exchange::{Block, Exchange, Host, Notice};
 use crate::link::{CableTx, Fault, Frame, Packet, Receive};
+use crate::respond::Response;
 use crate::{CablePlug, ModeTarget, timers};
 
 /// What a payload is for.
@@ -160,14 +161,14 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
     pub(crate) async fn incoming_payload(
         &mut self,
         kind: PayloadKind,
-    ) -> Result<(), Fault<P::Error>> {
+    ) -> Result<Response, Fault<P::Error>> {
         let partner = ModeTarget::Partner;
         let answer = (self.host).payload_received(partner, kind, self.link.block());
         match (answer, kind.reply()) {
-            (PayloadAnswer::NotSupported, _) => self.unsupported().await,
+            (PayloadAnswer::NotSupported, _) => Ok(Response::Unsupported),
             (PayloadAnswer::Reply, Some(reply)) if self.link.too_late() => {
                 self.host.notify(Notice::PayloadFailed(partner, reply));
-                Ok(())
+                Ok(Response::None)
             }
             (PayloadAnswer::Reply, Some(reply)) if self.can_send_payload(partner, reply) => {
                 let sent = self.send_payload(partner, reply, Normal).await;
@@ -175,11 +176,11 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
                 if matches!(&sent, Err(fault) if fault.unsent()) {
                     self.host.notify(Notice::PayloadFailed(partner, reply));
                 }
-                sent.map(drop)
+                sent.map(|_| Response::None)
             }
             // A promise without data.
-            (PayloadAnswer::Reply, Some(_)) => self.unsupported().await,
-            (PayloadAnswer::Reply, None) | (PayloadAnswer::Received, _) => Ok(()),
+            (PayloadAnswer::Reply, Some(_)) => Ok(Response::Unsupported),
+            (PayloadAnswer::Reply, None) | (PayloadAnswer::Received, _) => Ok(Response::None),
         }
     }
 

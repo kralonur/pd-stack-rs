@@ -21,7 +21,7 @@ use pd_phy::TxMode::{self, Normal, StartAms};
 use pd_phy::{Roles, SinkPhy, TxError};
 use pd_protocol::{
     Answer, CablePlug, Connection, Contract, DiscoveryTarget, Exchange, Fault, Frame, Handover,
-    Kept, MAX_PDOS, Packet, Phase, Query, Receive, Start, epr_pdos,
+    Kept, MAX_PDOS, Packet, Phase, Query, Receive, Response, Start, epr_pdos,
 };
 
 use crate::dual::{Setup, SinkOnly, SourceHalf};
@@ -1136,25 +1136,26 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
         Ok(())
     }
 
-    async fn incoming_vconn(&mut self) -> Result<(), Fault<P::Error>> {
+    async fn incoming_vconn(&mut self) -> Result<Response, Fault<P::Error>> {
         let relinquishing = self.port.link.vconn;
         if !P::VCONN_SWAP {
             // Data Reset obliges a port to give a proper answer (Table 7.4).
-            return if self.port.can_reset_data() {
-                self.port.link.control(C::Reject, Normal).await
+            return Ok(if self.port.can_reset_data() {
+                Response::Control(C::Reject)
             } else {
-                self.port.unsupported().await
-            };
+                Response::Unsupported
+            });
         }
         if !relinquishing {
             if self.port.link.revision() != SpecRevision::Rev3 {
-                return self.port.unsupported().await;
+                return Ok(Response::Unsupported);
             }
             if self.port.link.no_vconn || !self.port.host.policy.accept_vconn_swap() {
-                return self.port.link.control(C::Reject, Normal).await;
+                return Ok(Response::Control(C::Reject));
             }
         }
-        self.port.incoming_vconn_swap().await
+        self.port.incoming_vconn_swap().await?;
+        Ok(Response::None)
     }
 
     fn can_ask(&self, command: &Command) -> bool {
@@ -1199,7 +1200,8 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
             // A VCONN handoff does not restart SinkEPREnterTimer (§9.2.27.2.1).
             match self.port.packet_response(deadline).await? {
                 Packet::Control(C::VconnSwap) => {
-                    self.incoming_vconn().await.map_err(Fault::during_ams)?
+                    let response = self.incoming_vconn().await.map_err(Fault::during_ams)?;
+                    (self.port.answer_with(response).await).map_err(Fault::during_ams)?
                 }
                 Packet::Data(D::EprMode) => match epr_action(self.port.link.words()) {
                     Some(Action::EnterSucceeded) => {
@@ -1283,74 +1285,61 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
         let Some(packet) = self.port.respond(packet).await? else {
             return Ok(State::Ready);
         };
-        match packet {
+        let response = match packet {
             Packet::Data(D::SourceCapabilities) | Packet::Extended(X::EprSourceCapabilities) => {
                 return self.evaluate(packet).await;
             }
             Packet::Control(C::GetSinkCap) => {
                 let words = self.config.capabilities(self.port.link.revision());
-                self.port
-                    .link
-                    .data(D::SinkCapabilities, words.as_slice(), Normal)
-                    .await?;
+                Response::Data(D::SinkCapabilities, words)
             }
             // What this port could supply, for information (§7.17).
             Packet::Control(C::GetSourceCap) if S::DUAL_ROLE => {
                 let revision = self.port.link.revision();
                 let policy = &mut *self.port.host.policy;
                 let words = self.source.capabilities(policy, revision);
-                self.port
-                    .link
-                    .data(D::SourceCapabilities, words.as_slice(), Normal)
-                    .await?;
+                Response::Data(D::SourceCapabilities, words)
             }
             Packet::Control(C::GetSourceCapExtended)
                 if S::DUAL_ROLE && self.port.link.revision() == SpecRevision::Rev3 =>
             {
                 let block = self.source.capabilities_extended();
-                self.port
-                    .extended(X::SourceCapabilitiesExtended, &block)
-                    .await?;
+                Response::extended(X::SourceCapabilitiesExtended, &block)
             }
             Packet::Control(C::GetSourceInfo)
                 if S::DUAL_ROLE && self.port.link.revision() == SpecRevision::Rev3 =>
             {
                 let words = self.source.info(&mut *self.port.host.policy);
-                self.port
-                    .link
-                    .data(D::SourceInfo, words.as_slice(), Normal)
-                    .await?;
+                Response::Data(D::SourceInfo, words)
             }
             Packet::Control(C::GetSinkCapExtended)
                 if self.port.link.revision() == SpecRevision::Rev3 =>
             {
-                self.port
-                    .extended(X::SinkCapabilitiesExtended, &self.config.extended_block())
-                    .await?;
+                Response::extended(X::SinkCapabilitiesExtended, &self.config.extended_block())
             }
             Packet::Control(C::VconnSwap) => self.incoming_vconn().await?,
             Packet::Control(C::DrSwap) => self.port.incoming_data_swap().await?,
             Packet::Control(C::DataReset) if self.port.can_reset_data() => {
                 self.port.incoming_data_reset().await?;
+                Response::None
             }
             Packet::Control(C::DataResetComplete) if self.port.can_reset_data() => {
                 return Err(Fault::Protocol);
             }
-            Packet::Control(C::PrSwap) if self.mode == Mode::Epr => {
-                self.port.link.control(C::Reject, Normal).await?
-            }
+            Packet::Control(C::PrSwap) if self.mode == Mode::Epr => Response::Control(C::Reject),
             Packet::Control(C::PrSwap) if S::DUAL_ROLE => {
                 let decision = self.source.accept_swap(&mut *self.port.host.policy);
                 if self.port.incoming_power_swap(decision).await? {
                     return self.leave().await;
                 }
+                Response::None
             }
             Packet::Data(D::EprMode) => match epr_action(self.port.link.words()) {
                 Some(Action::Exit) if self.mode == Mode::Epr => {
                     return Ok(self.exit());
                 }
-                Some(Action::Invalid(_)) => {}
-                _ if self.config.epr.is_empty() => self.port.unsupported().await?,
+                Some(Action::Invalid(_)) => Response::None,
+                _ if self.config.epr.is_empty() => Response::Unsupported,
                 _ => return Err(Fault::Protocol),
             },
             Packet::Extended(X::ExtendedControl)
@@ -1358,26 +1347,19 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
             {
                 let policy = &mut *self.port.host.policy;
                 match self.source.epr_capabilities(policy) {
-                    Some((block, len)) => {
-                        self.port
-                            .extended(X::EprSourceCapabilities, &block[..len])
-                            .await?
-                    }
-                    None => self.port.unsupported().await?,
+                    Some(block) => Response::Extended(X::EprSourceCapabilities, block),
+                    None => Response::Unsupported,
                 }
             }
             Packet::Extended(X::ExtendedControl) if !self.config.epr.is_empty() => {
                 let block = self.port.link.block();
                 if block.starts_with(&Ec::EprGetSinkCap.to_bytes()) {
-                    let (block, len) = self.config.epr_block();
-                    self.port
-                        .extended(X::EprSinkCapabilities, &block[..len])
-                        .await?;
+                    Response::Extended(X::EprSinkCapabilities, self.config.epr_block())
                 } else if block.starts_with(&Ec::EprKeepAliveAck.to_bytes()) {
                     // Supported but unexpected in Ready (Table 7.1).
                     return Err(Fault::Protocol);
                 } else {
-                    self.port.unsupported().await?;
+                    Response::Unsupported
                 }
             }
             Packet::Data(D::Alert) => {
@@ -1385,7 +1367,8 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
                 if alert.update_discovery() {
                     self.port.link.discovery.phase = Phase::Identity;
                 }
-                self.event(Event::Alert(alert))
+                self.event(Event::Alert(alert));
+                Response::None
             }
             Packet::Data(D::Bist) => {
                 if self
@@ -1394,6 +1377,7 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
                 {
                     self.port.bist(self.port.link.words()[0] >> 28).await?;
                 }
+                Response::None
             }
             // The late answer to a vendor message, a payload or an Alert.
             Packet::Control(C::NotSupported) if self.port.link.revision() == SpecRevision::Rev3 => {
@@ -1414,8 +1398,9 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
                 | X::CountryCodes
                 | X::CountryInfo,
             ) if self.port.link.revision() == SpecRevision::Rev3 => return Err(Fault::Protocol),
-            _ => self.port.unsupported().await?,
-        }
+            _ => Response::Unsupported,
+        };
+        self.port.answer_with(response).await?;
         Ok(State::Ready)
     }
 

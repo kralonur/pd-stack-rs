@@ -11,6 +11,7 @@ use pd_phy::TxMode::{self, Normal};
 
 use crate::exchange::{Answer, Exchange, Host, Notice};
 use crate::link::{Cable, CableTx, Fault, Frame, Packet, Phase, Receive};
+use crate::respond::Response;
 use crate::{ModeTarget, timers, vconn_fault};
 
 /// The UFP's answer to Enter_USB.
@@ -131,7 +132,7 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
     }
 
     /// PE_UEU_Enter_USB_Received
-    pub(crate) async fn incoming_enter_usb(&mut self) -> Result<(), Fault<P::Error>> {
+    pub(crate) fn incoming_enter_usb(&mut self) -> Result<Response, Fault<P::Error>> {
         let &[raw] = self.link.words() else {
             return Err(Fault::Protocol);
         };
@@ -141,7 +142,7 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
             UsbDecision::Wait => C::Wait,
             UsbDecision::NotSupported => C::NotSupported,
         };
-        self.link.control(answer, Normal).await
+        Ok(Response::Control(answer))
     }
 
     /// Can this port take part in a Data Reset? A DFP has to be able to become

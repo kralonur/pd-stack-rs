@@ -14,6 +14,7 @@ use pd_phy::{Phy, TxMode};
 
 use crate::exchange::{Exchange, Host, Notice};
 use crate::link::{CableTx, Fault, Frame, Link, Packet, Phase, Receive};
+use crate::respond::Response;
 use crate::{CablePlug, DiscoveredSvid, DiscoveryTarget, timers};
 
 /// Object Position that names every active mode in Exit Mode (Table 6.33).
@@ -280,7 +281,7 @@ impl ActiveModes {
         self.0.contains(&None)
     }
 
-    fn insert(&mut self, mode: AltMode) {
+    pub(crate) fn insert(&mut self, mode: AltMode) {
         if let Some(slot) = self.0.iter_mut().find(|slot| slot.is_none()) {
             *slot = Some(mode);
         }
@@ -444,7 +445,7 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
         }
     }
 
-    fn mode_event(&mut self, event: ModeEvent) {
+    pub(crate) fn mode_event(&mut self, event: ModeEvent) {
         self.host.notify(Notice::Mode(event));
     }
 
@@ -692,7 +693,7 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
 
     /// Unstructured VDMs belong to an active mode. Only a DFP starts such an
     /// exchange, so what a DFP receives is an answer (§8.4).
-    pub(crate) async fn incoming_vendor(&mut self, words: Objects) -> Result<(), Fault<P::Error>> {
+    pub(crate) fn incoming_vendor(&mut self, words: Objects) -> Response {
         let message = VendorMessage(words);
         let known = self.modes.has_svid(ModeTarget::Partner, message.svid());
         let answer = if known && self.link.is_dfp() {
@@ -704,15 +705,13 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
             VendorAnswer::NotSupported
         };
         match answer {
-            VendorAnswer::Received => Ok(()),
-            VendorAnswer::Reply(reply) => {
-                (self.link)
-                    .data(D::VendorDefined, reply.0.as_slice(), TxMode::Normal)
-                    .await
-            }
+            VendorAnswer::Received => Response::None,
+            VendorAnswer::Reply(reply) => Response::Data(D::VendorDefined, reply.0),
             // PD 2.0 §6.4.4: ignore unrecognized unstructured VDMs.
-            VendorAnswer::NotSupported if self.link.revision() == SpecRevision::Rev2 => Ok(()),
-            VendorAnswer::NotSupported => self.unsupported().await,
+            VendorAnswer::NotSupported if self.link.revision() == SpecRevision::Rev2 => {
+                Response::None
+            }
+            VendorAnswer::NotSupported => Response::Unsupported,
         }
     }
 
@@ -743,7 +742,7 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
         request: VdmHeader,
         vdos: &[u32],
         version: SvdmVersion,
-    ) -> Result<(), Fault<P::Error>> {
+    ) -> Result<Response, Fault<P::Error>> {
         // PD 2.0 Table 6-41: a DFP is never the responder.
         let responder = self.link.revision() != SpecRevision::Rev2 || !self.link.is_dfp();
         let offered = (self.host.modes().iter())
@@ -758,21 +757,14 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
                     VdmAnswer::Nak
                 } else {
                     let (words, len, next) = SvidModes::svids_ack(modes, self.svid_page, version);
-                    let sent = self
-                        .link
-                        .data(D::VendorDefined, &words[..len], TxMode::Normal);
-                    sent.await?;
-                    self.svid_page = next;
-                    return Ok(());
+                    let words = Objects::new(&words[..len]).unwrap_or_default();
+                    return Ok(Response::Svids(words, next));
                 }
             }
             Command::DiscoverModes if responder && vdos.is_empty() => match offered {
                 Some(entry) => {
                     let (words, len) = entry.modes_ack(version);
-                    let sent = self
-                        .link
-                        .data(D::VendorDefined, &words[..len], TxMode::Normal);
-                    return sent.await;
+                    return Ok(Response::data(D::VendorDefined, &words[..len]));
                 }
                 None => VdmAnswer::Nak,
             },
@@ -799,18 +791,20 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
             }
             _ => VdmAnswer::Nak,
         };
-        self.answer_vdm(request, version, answer).await
+        Ok(Response::Data(
+            D::VendorDefined,
+            answer.words(request, version),
+        ))
     }
 
     /// PE_UFP_VDM_Evaluate_Mode_Entry (§9.2.25.1). The mode is entered before
-    /// the ACK (§8.6.4). A lost GoodCRC does not undo it: the DFP has most
-    /// likely seen the ACK, and if not, it may enter or exit the mode again.
+    /// the ACK (§8.6.4).
     async fn incoming_enter(
         &mut self,
         request: VdmHeader,
         vdo: Option<&u32>,
         version: SvdmVersion,
-    ) -> Result<(), Fault<P::Error>> {
+    ) -> Result<Response, Fault<P::Error>> {
         let mode = AltMode {
             target: ModeTarget::Partner,
             svid: request.svid(),
@@ -831,18 +825,19 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
             ModeDecision::Busy
         };
         let answer = match decision {
-            ModeDecision::Entered => VdmAnswer::Ack(Objects::default()),
+            ModeDecision::Entered => {
+                let ack = VdmAnswer::Ack(Objects::default()).words(request, version);
+                return Ok(Response::Entered(ack, mode));
+            }
             ModeDecision::Nak => VdmAnswer::Nak,
             // PD 2.0 §6.4.4.3.4 forbids BUSY.
             ModeDecision::Busy if self.link.revision() == SpecRevision::Rev2 => VdmAnswer::Nak,
             ModeDecision::Busy => VdmAnswer::Busy,
         };
-        let sent = self.answer_vdm(request, version, answer).await;
-        if decision == ModeDecision::Entered {
-            self.modes.insert(mode);
-            self.mode_event(ModeEvent::Entered(mode));
-        }
-        sent
+        Ok(Response::Data(
+            D::VendorDefined,
+            answer.words(request, version),
+        ))
     }
 
     /// PE_UFP_VDM_Mode_Exit (§9.2.25.2): never BUSY, and NAK only for a mode
@@ -862,26 +857,21 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
         within(&mut self.link, until, self.host.pins_safe()).await?;
         Ok(VdmAnswer::Ack(Objects::default()))
     }
+}
 
-    async fn answer_vdm(
-        &mut self,
-        request: VdmHeader,
-        version: SvdmVersion,
-        answer: VdmAnswer,
-    ) -> Result<(), Fault<P::Error>> {
-        let (kind, vdos) = match answer {
-            VdmAnswer::Ack(vdos) => (CommandType::Ack, vdos),
-            VdmAnswer::Nak => (CommandType::Nak, Objects::default()),
-            VdmAnswer::Busy => (CommandType::Busy, Objects::default()),
+impl VdmAnswer {
+    /// The whole message.
+    fn words(self, request: VdmHeader, version: SvdmVersion) -> Objects {
+        let (kind, vdos) = match self {
+            Self::Ack(vdos) => (CommandType::Ack, vdos),
+            Self::Nak => (CommandType::Nak, Objects::default()),
+            Self::Busy => (CommandType::Busy, Objects::default()),
         };
         let mut words = [0; MAX_VDOS + 1];
         words[0] = request.answer(version, kind).0;
         let vdos = &vdos.as_slice()[..vdos.as_slice().len().min(MAX_VDOS)];
         words[1..=vdos.len()].copy_from_slice(vdos);
-        let words = &words[..=vdos.len()];
-        self.link
-            .data(D::VendorDefined, words, TxMode::Normal)
-            .await
+        Objects::new(&words[..=vdos.len()]).unwrap_or_default()
     }
 }
 

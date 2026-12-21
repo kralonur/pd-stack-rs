@@ -32,4 +32,5 @@ pub use query::{
     CablePlug, CableSyncError, DiscoveredSvid, DiscoveryTarget, EprBlock, MAX_PDOS, Mode, Query,
     Reply, Svids,
 };
+pub use respond::Response;
 pub use usb::{DataReset, UsbAnswer, UsbDecision};

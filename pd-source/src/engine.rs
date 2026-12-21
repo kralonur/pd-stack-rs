@@ -22,7 +22,7 @@ use pd_phy::TxMode::Normal;
 use pd_phy::{Roles, Rp, SourcePhy, TxError};
 use pd_protocol::{
     Answer, Cable, Connection, Contract, DiscoveryTarget, Exchange, Fault, Frame, Handover, Kept,
-    Packet, Phase, Receive, Start,
+    Packet, Phase, Receive, Response, Start,
 };
 
 use crate::dual::{Setup, SinkHalf, SourceOnly};
@@ -1387,12 +1387,12 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
 
     /// The present VCONN Source may not refuse (§7.13), and this port can take
     /// the role back unless that has failed before.
-    async fn incoming_vconn(&mut self) -> Result<(), Fault<P::Error>> {
+    async fn incoming_vconn(&mut self) -> Result<Response, Fault<P::Error>> {
         if !P::VCONN_SWAP {
-            return self.port.unsupported().await;
+            return Ok(Response::Unsupported);
         }
         if !self.port.link.vconn && self.port.link.no_vconn {
-            return self.port.link.control(C::Reject, Normal).await;
+            return Ok(Response::Control(C::Reject));
         }
         // §7.31.18.4: an EPR source has two seconds to discover the plug,
         // including the time to take VCONN back.
@@ -1404,7 +1404,7 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
         if before && !self.port.link.vconn {
             self.session.reclaim = reclaim;
         }
-        result
+        result.map(|()| Response::None)
     }
 
     // ---- EPR Mode ----
@@ -1520,7 +1520,7 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
             return Ok(State::Ready);
         };
         let rev3 = self.rev3();
-        match packet {
+        let response = match packet {
             Packet::Data(D::Request) => return self.negotiate(packet).await,
             Packet::Data(D::EprRequest) if self.config.epr => {
                 return self.negotiate(packet).await;
@@ -1531,10 +1531,7 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
                     // For information only (§9.2.3.15).
                     self.refresh_offer();
                     let caps = self.advertisement(Mode::Spr, true);
-                    self.port
-                        .link
-                        .data(D::SourceCapabilities, caps.words(), Normal)
-                        .await?;
+                    Response::data(D::SourceCapabilities, caps.words())
                 }
             },
             Packet::Data(D::EprMode) => match epr_action(self.port.link.words()) {
@@ -1545,58 +1542,44 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
                 Some(Action::Exit) if self.session.mode == Mode::Epr => {
                     return within_ams(self.leave_epr().await);
                 }
-                Some(Action::Invalid(_)) => {}
+                Some(Action::Invalid(_)) => Response::None,
                 _ => return Err(Fault::Protocol.into()),
             },
             Packet::Extended(X::ExtendedControl) => {
                 let block = self.port.link.block();
                 if block.starts_with(&Ec::EprKeepAlive.to_bytes()) && self.session.mode == Mode::Epr
                 {
-                    self.port
-                        .link
-                        .extended_control(Ec::EprKeepAliveAck, Normal)
-                        .await?;
+                    Response::extended(X::ExtendedControl, &Ec::EprKeepAliveAck.to_bytes())
                 } else if block.starts_with(&Ec::EprGetSourceCap.to_bytes()) && self.config.epr {
                     if self.session.mode == Mode::Epr {
                         return within_ams(self.advertise().await);
                     }
                     self.refresh_offer();
-                    let (block, len) = self.advertisement(Mode::Epr, true).block();
-                    self.port
-                        .extended(X::EprSourceCapabilities, &block[..len])
-                        .await?;
+                    let block = self.advertisement(Mode::Epr, true).block();
+                    Response::Extended(X::EprSourceCapabilities, block)
                 } else if block.starts_with(&Ec::EprGetSinkCap.to_bytes())
-                    && let Some((block, len)) = self.sink.epr_capabilities()
+                    && let Some(block) = self.sink.epr_capabilities()
                 {
-                    self.port
-                        .extended(X::EprSinkCapabilities, &block[..len])
-                        .await?;
+                    Response::Extended(X::EprSinkCapabilities, block)
                 } else {
-                    self.port.unsupported().await?;
+                    Response::Unsupported
                 }
             }
             // What this port needs as a sink.
             Packet::Control(C::GetSinkCap) if N::DUAL_ROLE => {
                 let words = self.sink.capabilities(self.port.link.revision());
-                self.port
-                    .link
-                    .data(D::SinkCapabilities, words.as_slice(), Normal)
-                    .await?;
+                Response::Data(D::SinkCapabilities, words)
             }
             Packet::Control(C::GetSinkCapExtended) if rev3 && N::DUAL_ROLE => {
                 let block = self.sink.capabilities_extended();
-                self.port
-                    .extended(X::SinkCapabilitiesExtended, &block)
-                    .await?;
+                Response::extended(X::SinkCapabilitiesExtended, &block)
             }
             Packet::Control(C::GetSourceCapExtended) if rev3 => {
                 let (spr, epr) = self.config.pdp_ratings();
                 let block = self.config.extended.to_bytes(spr, epr);
-                self.port
-                    .extended(X::SourceCapabilitiesExtended, &block)
-                    .await?;
+                Response::extended(X::SourceCapabilitiesExtended, &block)
             }
-            Packet::Control(C::GetSourceInfo) if rev3 => self.give_source_info().await?,
+            Packet::Control(C::GetSourceInfo) if rev3 => self.give_source_info()?,
             Packet::Control(C::GetPpsStatus) if rev3 && self.offer.pps() => {
                 let mut status = self.port.host.policy.pps_status();
                 let pps = matches!(
@@ -1607,7 +1590,7 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
                 if status.current_limit() && !pps {
                     status = PpsStatus::UNSUPPORTED;
                 }
-                self.port.extended(X::PpsStatus, &status.0).await?;
+                Response::extended(X::PpsStatus, &status.0)
             }
             Packet::Control(C::VconnSwap) => self.incoming_vconn().await?,
             Packet::Control(C::DrSwap) => self.port.incoming_data_swap().await?,
@@ -1615,18 +1598,20 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
                 let vconn = self.port.link.vconn;
                 self.port.incoming_data_reset().await?;
                 self.follow_vconn(vconn);
+                Response::None
             }
             Packet::Control(C::DataResetComplete) if self.port.can_reset_data() => {
                 return Err(Fault::Protocol.into());
             }
             Packet::Control(C::PrSwap) if self.session.mode == Mode::Epr => {
-                self.port.link.control(C::Reject, Normal).await?
+                Response::Control(C::Reject)
             }
             Packet::Control(C::PrSwap) if N::DUAL_ROLE => {
                 let decision = self.sink.accept_swap(&mut *self.port.host.policy);
                 if self.port.incoming_power_swap(decision).await? {
                     return Ok(State::Leaving(Handover::Swap));
                 }
+                Response::None
             }
             // This port has signaled nothing (§9.2.20.5.2).
             Packet::Control(C::FrSwap) if rev3 && self.sink.fast_swap() => {
@@ -1638,17 +1623,20 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
                     self.port.link.discovery.phase = Phase::Identity;
                 }
                 self.event(Event::Alert(alert));
+                Response::None
             }
             Packet::Data(D::Bist) => {
                 let pdo = self.session.active.map(|a| a.pdo());
                 if matches!(pdo, Some(SourcePdo::Fixed(p)) if p.is_vsafe5v()) {
                     self.port.bist(self.port.link.words()[0] >> 28).await?;
                 }
+                Response::None
             }
             // The late answer to a vendor message, a payload or an Alert.
             Packet::Control(C::NotSupported) if rev3 => {
                 self.event(Event::NotSupported);
                 self.hold_off();
+                Response::None
             }
             // Answers to questions nobody asked (Table 7.1).
             Packet::Control(C::Accept | C::Wait | C::Reject | C::PsRdy)
@@ -1670,21 +1658,19 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
                 | X::CountryCodes
                 | X::CountryInfo,
             ) if rev3 => return Err(Fault::Protocol.into()),
-            _ => self.port.unsupported().await?,
-        }
+            _ => Response::Unsupported,
+        };
+        self.port.answer_with(response).await?;
         Ok(State::Ready)
     }
 
-    async fn give_source_info(&mut self) -> Result<(), Fault<P::Error>> {
+    fn give_source_info(&mut self) -> Result<Response, Fault<P::Error>> {
         let offered = self.session.offered.ok_or(Fault::Protocol)?;
         self.refresh_offer();
         let info = (self.config).source_info(&self.offer, self.session.limit, &offered);
         let words = [info.sido1, info.sido2.unwrap_or(0)];
         let count = 1 + usize::from(info.sido2.is_some());
-        self.port
-            .link
-            .data(D::SourceInfo, &words[..count], Normal)
-            .await
+        Ok(Response::data(D::SourceInfo, &words[..count]))
     }
 
     // ---- Recovery ----

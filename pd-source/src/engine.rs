@@ -1061,7 +1061,7 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
     /// This command was not sent and won't be replayed.
     fn interrupted(&mut self, command: Command) {
         self.event(Event::Interrupted);
-        self.port.failed(command);
+        self.port.failed(&command);
     }
 
     /// Local commands wait for tAMSRepeat after a negative reply (§7.31.4.2).
@@ -1254,7 +1254,7 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
                 Err(Fault::Intervening(kept)) => return Err(Fault::Displaced(kept).into()),
                 Err(fault) => {
                     if !fault.unsent() {
-                        self.port.failed(command);
+                        self.port.failed(&command);
                     }
                     return Err(fault.into());
                 }

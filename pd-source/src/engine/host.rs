@@ -34,8 +34,8 @@ pub(super) struct Local<'a, D> {
 impl<D: Policy> Host for Local<'_, D> {
     type Command = Command;
 
-    fn promise(command: Command) -> Option<Promise> {
-        match command {
+    fn promise(command: &Command) -> Option<Promise> {
+        match *command {
             Command::Mode(ModeCommand::Enter(entry)) => Some(Promise::Mode(entry.mode())),
             Command::SendPayload(target, kind) => Some(Promise::Payload(target, kind)),
             _ => None,
@@ -46,8 +46,8 @@ impl<D: Policy> Host for Local<'_, D> {
         self.policy.command().await
     }
 
-    fn urgent(&self, command: Command) -> Option<Urgent> {
-        match command {
+    fn urgent(&self, command: &Command) -> Option<Urgent> {
+        match *command {
             Command::HardReset => Some(Urgent::HardReset),
             Command::FastRoleSwap if self.fast_swap => Some(Urgent::FastRoleSwap),
             _ => None,

@@ -263,12 +263,6 @@ pub struct Request {
 }
 
 impl Request {
-    pub(crate) const NONE: Self = Self {
-        mode: Mode::Spr,
-        pdo: SourcePdo::Fixed(SourceFixed(0)),
-        rdo: Rdo(0),
-    };
-
     pub fn mode(self) -> Mode {
         self.mode
     }

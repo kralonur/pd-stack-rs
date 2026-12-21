@@ -202,7 +202,7 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
         self.svid_page = 0;
         self.end_modes(|_| true);
         if let Some(command) = self.queued.take() {
-            self.failed(command);
+            self.failed(&command);
         }
         if self.link.restore_data_role().await? {
             self.host.notify(Notice::DataRole(self.link.data_role()));

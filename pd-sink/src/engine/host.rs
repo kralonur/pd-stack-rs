@@ -22,8 +22,8 @@ pub(super) struct Local<'a, Dpm> {
 impl<Dpm: Policy> Host for Local<'_, Dpm> {
     type Command = Command;
 
-    fn promise(command: Command) -> Option<Promise> {
-        match command {
+    fn promise(command: &Command) -> Option<Promise> {
+        match *command {
             Command::Mode(ModeCommand::Enter(entry)) => Some(Promise::Mode(entry.mode())),
             Command::SendPayload(target, kind) => Some(Promise::Payload(target, kind)),
             _ => None,
@@ -34,7 +34,7 @@ impl<Dpm: Policy> Host for Local<'_, Dpm> {
         self.policy.command().await
     }
 
-    fn urgent(&self, command: Command) -> Option<Urgent> {
+    fn urgent(&self, command: &Command) -> Option<Urgent> {
         matches!(command, Command::HardReset).then_some(Urgent::HardReset)
     }
 
@@ -130,8 +130,8 @@ impl<Dpm: Policy> Host for Local<'_, Dpm> {
 
 impl Command {
     /// Commands that only ask for information.
-    pub(super) fn query(self) -> Option<Query> {
-        Some(match self {
+    pub(super) fn query(&self) -> Option<Query> {
+        Some(match *self {
             Self::GetStatus => Query::Status,
             Self::GetPpsStatus => Query::PpsStatus,
             Self::GetSourceCapabilitiesExtended => Query::SourceCapabilitiesExtended,

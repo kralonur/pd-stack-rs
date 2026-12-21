@@ -68,12 +68,12 @@ pub trait Host {
     type Command: Copy;
 
     /// What the end of this command has to be reported for.
-    fn promise(command: Self::Command) -> Option<Promise>;
+    fn promise(command: &Self::Command) -> Option<Promise>;
 
     /// Must be cancel-safe.
     fn command(&mut self) -> impl Future<Output = Self::Command>;
 
-    fn urgent(&self, command: Self::Command) -> Option<Urgent>;
+    fn urgent(&self, command: &Self::Command) -> Option<Urgent>;
 
     fn notify(&mut self, notice: Notice);
 
@@ -156,7 +156,7 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
     /// Hard Reset preempts any wait (§9.2.4.8), and so does Fast Role Swap once
     /// there is an Explicit Contract (§9.2.20.6.1).
     pub fn preempt(&self, command: H::Command) -> Result<(), Fault<P::Error>> {
-        match self.host.urgent(command) {
+        match self.host.urgent(&command) {
             Some(Urgent::HardReset) => Err(Fault::HardRequested),
             Some(Urgent::FastRoleSwap) if self.link.contract != Contract::Default => {
                 Err(Fault::FastRoleSwap)
@@ -166,7 +166,7 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
     }
 
     /// This command is over. Some promise an event, whatever ends them.
-    pub fn failed(&mut self, command: H::Command) {
+    pub fn failed(&mut self, command: &H::Command) {
         match H::promise(command) {
             // The mode may be active already: then the pins have to stay.
             Some(Promise::Mode(mode)) if !self.modes.contains(mode) => {
@@ -184,13 +184,13 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
     /// the event could also mean a payload under way.
     pub fn refuse(&mut self, command: H::Command) {
         self.host.notify(Notice::InvalidCommand);
-        self.failed(command);
+        self.failed(&command);
     }
 
     /// Keep one command for later.
     fn enqueue(&mut self, command: H::Command) -> Result<(), Fault<P::Error>> {
         self.preempt(command)?;
-        if self.queued.is_some() || self.host.urgent(command).is_some() {
+        if self.queued.is_some() || self.host.urgent(&command).is_some() {
             self.host.notify(Notice::InvalidCommand);
         } else {
             self.queued = Some(command);

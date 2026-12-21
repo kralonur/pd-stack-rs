@@ -702,19 +702,9 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
             },
             Task::FastSwap => self.prepare_fast_swap().await,
             Task::Command(Command::SendAlert(alert)) => self.send_alert(alert).await,
-            Task::Command(Command::SwapVconn) => match self.port.swap_vconn(StartAms).await {
-                Ok(answer) => self.swapped(answer).await,
-                Err(fault) => Err(fault),
-            },
-            Task::Command(Command::SwapDataRole) => match self.port.swap_data(StartAms).await {
-                Ok(answer) => self.swapped(answer).await,
-                Err(fault) => Err(fault),
-            },
-            Task::Command(Command::SwapPowerRole) => match self.port.swap_power(StartAms).await {
-                Ok(Answer::Got(true)) => self.leave().await,
-                Ok(answer) => self.swapped(answer).await,
-                Err(fault) => Err(fault),
-            },
+            Task::Command(
+                command @ (Command::SwapVconn | Command::SwapDataRole | Command::SwapPowerRole),
+            ) => self.swap(command).await,
             Task::Command(Command::Mode(_) | Command::EnterUsb(..) | Command::SendPayload(..)) => {
                 self.command_usb().await
             }
@@ -1033,9 +1023,17 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
         Ok(State::Ready)
     }
 
-    /// What the partner said to a request for a role swap.
-    async fn swapped(&mut self, answer: Answer<bool>) -> Result<State, Fault<P::Error>> {
+    /// Ask for a role swap.
+    async fn swap(&mut self, command: Command) -> Result<State, Fault<P::Error>> {
+        let answer = match command {
+            Command::SwapVconn => self.port.swap_vconn(StartAms).await?,
+            Command::SwapDataRole => self.port.swap_data(StartAms).await?,
+            _ => self.port.swap_power(StartAms).await?,
+        };
         let refusal = match answer {
+            Answer::Got(true) if matches!(command, Command::SwapPowerRole) => {
+                return self.leave().await;
+            }
             Answer::Got(true) => return Ok(State::Ready),
             Answer::Got(false) => Event::Wait,
             Answer::Rejected => Event::Rejected,

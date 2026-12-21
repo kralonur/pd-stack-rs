@@ -26,8 +26,6 @@ use crate::{CablePlug, PayloadKind, timers};
 /// Ping (Type-C PD 2.0 §6.3.5); deprecated by PD 3.x.
 const PD2_PING: u8 = 0b00101;
 
-/// The largest chunked frame is seven objects plus the message header (§6.1.4).
-const TX_SIZE: usize = HEADER_LEN + MAX_DATA_OBJECTS * OBJECT_LEN;
 /// nMessageIDCount (Table 7.12), also the mask for the three-bit counter.
 const ID_MASK: u8 = 7;
 
@@ -479,7 +477,11 @@ pub struct Link<'a, P> {
     unanswered: u8,
     /// Already taken from the PHY, but not processed yet. Until then it voids
     /// everything that is to be sent (Table 7.3).
-    held: Option<(Received, [u8; MAX_FRAME_LEN])>,
+    held: Option<Received>,
+    /// The only buffers for whole frames. `rx` belongs to `held` as long as there
+    /// is one: until it is processed, nothing else is sent or received.
+    pub(crate) rx: [u8; MAX_FRAME_LEN],
+    tx: [u8; MAX_FRAME_LEN],
     /// A message that crossed an exchange, until that is over.
     crossed: Option<Crossed>,
     /// When it is too late to answer the last frame, if it had to wait.
@@ -530,6 +532,8 @@ impl<'a, P: Phy> Link<'a, P> {
             attentions: Attentions::default(),
             unanswered: 0,
             held: None,
+            rx: [0; _],
+            tx: [0; _],
             crossed: None,
             answer_by: None,
             epoch: Instant::MIN,
@@ -694,6 +698,7 @@ impl<'a, P: Phy> Link<'a, P> {
     }
 
     /// Put a frame aside that the engine has to serve.
+    #[inline(never)]
     pub fn keep(&mut self, frame: Frame) -> Kept {
         self.kept = frame;
         Kept(())
@@ -845,10 +850,10 @@ impl<'a, P: Phy> Link<'a, P> {
     /// communication is off until a Hard Reset is complete (§9.1.2.4.1), and
     /// what crossed it must not start another one.
     pub async fn discard_for(&mut self, duration: Duration) -> Result<(), Fault<P::Error>> {
-        let mut buf = [0; MAX_FRAME_LEN];
+        self.held = None;
         let failed = async {
             loop {
-                if let Err(RxError::Phy(e)) = self.phy.receive(&mut buf).await {
+                if let Err(RxError::Phy(e)) = self.phy.receive(&mut self.rx).await {
                     return e;
                 }
             }
@@ -933,15 +938,29 @@ impl<'a, P: Phy> Link<'a, P> {
         )
     }
 
-    pub async fn accept_soft_reset(
+    pub fn accept_soft_reset(
         &mut self,
         revision: SpecRevision,
-    ) -> Result<(), Fault<P::Error>> {
+    ) -> impl Future<Output = Result<(), Fault<P::Error>>> {
         let header = self.header_at(MessageType::Control(C::Accept), revision);
-        self.send(&header.to_bytes(), TxMode::Normal).await
+        self.send_header(header, TxMode::Normal)
     }
 
-    async fn send(&mut self, frame: &[u8], mode: TxMode) -> Result<(), Fault<P::Error>> {
+    fn send_header(
+        &mut self,
+        header: Header,
+        mode: TxMode,
+    ) -> impl Future<Output = Result<(), Fault<P::Error>>> {
+        self.tx[..HEADER_LEN].copy_from_slice(&header.to_bytes());
+        self.send(Ok(HEADER_LEN), mode)
+    }
+
+    async fn send(
+        &mut self,
+        encoded: Result<usize, message::EncodeError>,
+        mode: TxMode,
+    ) -> Result<(), Fault<P::Error>> {
+        let len = encoded?;
         let mode = match self.revision() {
             SpecRevision::Rev2 => TxMode::Normal,
             SpecRevision::Rev3 => mode,
@@ -952,7 +971,7 @@ impl<'a, P: Phy> Link<'a, P> {
         let id = self.tx_id;
         let mut repeats = 0;
         self.last_sop = loop {
-            match transmit(self.phy, Sop::Sop, frame, mode, &mut self.tx_id).await {
+            match transmit(self.phy, Sop::Sop, &self.tx[..len], mode, &mut self.tx_id).await {
                 Err(Fault::Discarded)
                     if mode == TxMode::Normal
                         && repeats <= MAX_RETRIES
@@ -999,7 +1018,7 @@ impl<'a, P: Phy> Link<'a, P> {
             Roles::SINK.data,
             cable.revision.unwrap_or(cable.probe),
         );
-        let mut buf = [0; TX_SIZE];
+        let buf = &mut self.tx;
         let len = match tx {
             CableTx::Reset | CableTx::Status | CableTx::Revision => {
                 buf[..HEADER_LEN].copy_from_slice(&header.to_bytes());
@@ -1013,20 +1032,20 @@ impl<'a, P: Phy> Link<'a, P> {
                     .get_mut(1..len)
                     .ok_or(Fault::Protocol)?
                     .copy_from_slice(vdos);
-                message::encode_data(header, &words[..len], &mut buf)?
+                message::encode_data(header, &words[..len], buf)?
             }
-            CableTx::EnterUsb(object) => message::encode_data(header, &[object.raw()], &mut buf)?,
+            CableTx::EnterUsb(object) => message::encode_data(header, &[object.raw()], buf)?,
             // Target 0 = port/cable plug (Table 6.65); always chunked (§6.5).
-            CableTx::Manufacturer => message::encode_chunk(header, 0, &[0, 0], &mut buf)?,
-            CableTx::ChunkRequest(_, n) => message::encode_chunk_request(header, n, &mut buf)?,
-            CableTx::Chunk(_, n, block) => message::encode_chunk(header, n, block, &mut buf)?,
+            CableTx::Manufacturer => message::encode_chunk(header, 0, &[0, 0], buf)?,
+            CableTx::ChunkRequest(_, n) => message::encode_chunk_request(header, n, buf)?,
+            CableTx::Chunk(_, n, block) => message::encode_chunk(header, n, block, buf)?,
         };
         if self.held.is_some() {
             return Err(Fault::Discarded);
         }
         let start = Instant::now();
         let id = &mut cable.plug(plug).tx_id;
-        match transmit(self.phy, sop(plug), &buf[..len], mode, id).await {
+        match transmit(self.phy, sop(plug), &self.tx[..len], mode, id).await {
             // Only Discover Identity is exempt from cable Soft_Reset on
             // missing GoodCRC (§8.6.1.2.1).
             Err(Fault::Unacknowledged) if matches!(tx, CableTx::Vdm(v, _) if v.is_discover_identity()) =>
@@ -1049,57 +1068,62 @@ impl<'a, P: Phy> Link<'a, P> {
         }
     }
 
-    pub async fn control(&mut self, kind: C, mode: TxMode) -> Result<(), Fault<P::Error>> {
+    pub fn control(
+        &mut self,
+        kind: C,
+        mode: TxMode,
+    ) -> impl Future<Output = Result<(), Fault<P::Error>>> {
         let header = self.header(MessageType::Control(kind));
-        self.send(&header.to_bytes(), mode).await
+        self.send_header(header, mode)
     }
 
-    pub async fn data(
+    pub fn data(
         &mut self,
         kind: D,
         objects: &[u32],
         mode: TxMode,
-    ) -> Result<(), Fault<P::Error>> {
-        let mut buf = [0; TX_SIZE];
-        let len = message::encode_data(self.header(MessageType::Data(kind)), objects, &mut buf)?;
-        self.send(&buf[..len], mode).await
+    ) -> impl Future<Output = Result<(), Fault<P::Error>>> {
+        let header = self.header(MessageType::Data(kind));
+        let encoded = message::encode_data(header, objects, &mut self.tx);
+        self.send(encoded, mode)
     }
 
-    pub async fn extended_control(
+    pub fn extended_control(
         &mut self,
         control: ExtendedControl,
         mode: TxMode,
-    ) -> Result<(), Fault<P::Error>> {
+    ) -> impl Future<Output = Result<(), Fault<P::Error>>> {
         self.send_extended(X::ExtendedControl, 0, &control.to_bytes(), mode)
-            .await
     }
 
     pub fn chunked(&self) -> bool {
         self.unchunked != Some(true)
     }
 
-    pub async fn send_extended(
-        &mut self,
+    pub fn send_extended<'l>(
+        &'l mut self,
         kind: X,
         number: u8,
         block: &[u8],
         mode: TxMode,
-    ) -> Result<(), Fault<P::Error>> {
-        let mut buf = [0; MAX_FRAME_LEN];
+    ) -> impl Future<Output = Result<(), Fault<P::Error>>> + use<'l, 'a, P> {
         let header = self.header(MessageType::Extended(kind));
-        let len = if self.chunked() {
-            message::encode_chunk(header, number, block, &mut buf)?
+        let encoded = if self.chunked() {
+            message::encode_chunk(header, number, block, &mut self.tx)
         } else {
-            message::encode_unchunked(header, block, &mut buf)?
+            message::encode_unchunked(header, block, &mut self.tx)
         };
-        self.send(&buf[..len], mode).await
+        self.send(encoded, mode)
     }
 
-    pub async fn request_chunk(&mut self, kind: X, next: u8) -> Result<(), Fault<P::Error>> {
-        let mut buf = [0; TX_SIZE];
+    pub fn request_chunk(
+        &mut self,
+        kind: X,
+        next: u8,
+    ) -> impl Future<Output = Result<(), Fault<P::Error>>> {
         let header = self.header(MessageType::Extended(kind));
-        let len = message::encode_chunk_request(header, next, &mut buf)?;
-        self.send(&buf[..len], TxMode::Normal).await
+        let encoded = message::encode_chunk_request(header, next, &mut self.tx);
+        self.send(encoded, TxMode::Normal)
     }
 
     /// The objects of the last [`Packet::Data`].
@@ -1121,15 +1145,15 @@ impl<'a, P: Phy> Link<'a, P> {
     /// tell. If our GoodCRC was lost, the partner repeats its message just when
     /// the answer to it is due. Anything else is kept for the next read.
     async fn displaced_by_repeat(&mut self) -> Result<bool, Fault<P::Error>> {
-        let mut frame = [0; MAX_FRAME_LEN];
-        let received = match with_timeout(timers::DISPLACED, self.phy.receive(&mut frame)).await {
+        let receive = self.phy.receive(&mut self.rx);
+        let received = match with_timeout(timers::DISPLACED, receive).await {
             Ok(Ok(received)) => received,
             Ok(Err(RxError::HardReset)) => return Err(Fault::HardReceived),
             Ok(Err(RxError::FastRoleSwap)) => return Err(Fault::FastRoleSwap),
             Ok(Err(RxError::Phy(e))) => return Err(Fault::Phy(e)),
             Err(_) => return Ok(false),
         };
-        let header = Header::from_bytes([frame[0], frame[1]]);
+        let header = Header::from_bytes([self.rx[0], self.rx[1]]);
         let repeat = received.sop == Sop::Sop
             && received.len >= HEADER_LEN
             && (self.last_sop..=Instant::now()).contains(&received.acknowledged_at)
@@ -1138,7 +1162,7 @@ impl<'a, P: Phy> Link<'a, P> {
         if repeat {
             self.last_sop = received.acknowledged_at;
         } else {
-            self.held = Some((received, frame));
+            self.held = Some(received);
         }
         Ok(repeat)
     }
@@ -1157,7 +1181,7 @@ impl<'a, P: Phy> Link<'a, P> {
 
     /// The answer that came in the middle of another exchange. The plug does not
     /// wait long for somebody to ask for the rest of it.
-    fn late_answer(&mut self, buf: &mut [u8]) -> Option<Received> {
+    fn late_answer(&mut self) -> Option<(Received, [u8; CHUNK_FRAME])> {
         let (received, frame) = self.cable.as_mut()?.late.take()?;
         let bytes = &frame[..received.len];
         let complete = !matches!(
@@ -1165,8 +1189,7 @@ impl<'a, P: Phy> Link<'a, P> {
             Ok(Body::Extended { header, .. }) if chunk_count(header.data_size()) > 1
         );
         let recent = Instant::now() < received.acknowledged_at + timers::CHUNK_REQUEST;
-        buf[..received.len].copy_from_slice(bytes);
-        (complete || recent).then_some(received)
+        (complete || recent).then_some((received, frame))
     }
 
     /// The answer of the plug makes no sense.
@@ -1205,31 +1228,34 @@ impl<'a, P: Phy> Link<'a, P> {
         {
             return Ok(frame);
         }
-        let mut buf = [0; MAX_FRAME_LEN];
         loop {
             let late = match expected {
-                Receive::Idle => self.late_answer(&mut buf),
+                Receive::Idle => self.late_answer(),
                 _ => None,
             };
-            let received = if let Some(late) = late {
-                late
-            } else if let Some((received, frame)) = self.held.take() {
-                buf = frame;
+            let received = if let Some((received, _)) = late {
+                received
+            } else if let Some(received) = self.held.take() {
                 received
             } else {
-                self.phy.receive(&mut buf).await.map_err(|e| match e {
+                self.phy.receive(&mut self.rx).await.map_err(|e| match e {
                     RxError::HardReset => Fault::HardReceived,
                     RxError::FastRoleSwap => Fault::FastRoleSwap,
                     RxError::Phy(e) => Fault::Phy(e),
                 })?
             };
-            let bytes = buf.get(..received.len).unwrap_or_default();
-            let header = bytes.first_chunk().copied().map(Header::from_bytes);
+            let buf = late.as_ref().map_or(&self.rx[..], |(_, frame)| frame);
+            let header = (buf.get(..received.len))
+                .and_then(<[u8]>::first_chunk)
+                .copied()
+                .map(Header::from_bytes);
             // Nothing that a plug says settles anything between the ports.
             let from_partner = header.filter(|_| received.sop == Sop::Sop);
             if self.is_void(received.acknowledged_at, from_partner) {
                 continue;
             }
+            let buf = late.as_ref().map_or(&self.rx[..], |(_, frame)| frame);
+            let bytes = buf.get(..received.len).unwrap_or_default();
             if bytes.len() == HEADER_LEN
                 && header.is_some_and(|h| h.message_type() == MessageType::Control(C::GoodCrc))
             {

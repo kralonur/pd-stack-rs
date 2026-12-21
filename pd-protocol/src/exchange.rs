@@ -10,7 +10,7 @@ use pd_message::extended::chunk_count;
 use pd_message::header::{ControlType as C, DataType as D, ExtendedType as X};
 use pd_message::status::{BatterySnapshot, ManufacturerInfo, Status};
 use pd_message::vdm::{IDENTITY_OBJECTS, SvdmVersion, SvidModes, VdmHeader};
-use pd_message::{DataRole, MAX_FRAME_LEN, SpecRevision};
+use pd_message::{DataRole, SpecRevision};
 use pd_phy::{Phy, RxError, TxError, TxMode};
 
 use crate::link::{Contract, Crossed, Fault, Frame, Kept, Link, Packet, Receive};
@@ -529,9 +529,9 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
             },
             TEST_DATA => {
                 // GoodCRC only, until hard reset (§6.4.3.1).
-                let mut buf = [0; MAX_FRAME_LEN];
                 loop {
-                    match select(self.link.phy.receive(&mut buf), self.host.command()).await {
+                    let receive = self.link.phy.receive(&mut self.link.rx);
+                    match select(receive, self.host.command()).await {
                         Either::First(Ok(_)) => continue,
                         Either::First(Err(RxError::HardReset)) => return Err(Fault::HardReceived),
                         Either::First(Err(RxError::FastRoleSwap)) => {

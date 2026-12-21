@@ -129,8 +129,9 @@ impl<E> From<message::EncodeError> for Fault<E> {
 #[derive(Debug, Clone, Copy)]
 pub enum Packet {
     Control(C),
-    Data(D, Objects),
-    /// The reassembled data is available through `Link::block` until the next read.
+    /// Its objects are available through [`Link::words`] until the next read.
+    Data(D),
+    /// The same goes for its reassembled data and [`Link::block`].
     Extended(X),
 }
 
@@ -151,6 +152,7 @@ pub enum Receive {
 /// A message that waits for the end of an exchange, with its data.
 pub(crate) struct Crossed {
     pub packet: Packet,
+    pub words: Objects,
     len: usize,
     data: [u8; MAX_EXTENDED_MSG_CHUNK_LEN],
     answer_by: Instant,
@@ -206,15 +208,12 @@ impl Frame {
     fn is_reply(&self, role: PowerRole) -> bool {
         match self {
             // What a source may offer to a sink is information for a source.
-            Self::Complete(Packet::Data(D::SourceCapabilities, _))
+            Self::Complete(Packet::Data(D::SourceCapabilities))
             | Self::Complete(Packet::Extended(X::EprSourceCapabilities))
             | Self::More(X::EprSourceCapabilities, _) => role == PowerRole::Source,
             Self::Complete(
                 Packet::Control(C::Accept | C::Reject | C::Wait | C::NotSupported)
-                | Packet::Data(
-                    D::SinkCapabilities | D::Revision | D::SourceInfo | D::BatteryStatus,
-                    _,
-                ),
+                | Packet::Data(D::SinkCapabilities | D::Revision | D::SourceInfo | D::BatteryStatus),
             ) => true,
             Self::Complete(Packet::Extended(x)) | Self::More(x, _) => is_reply_block(*x),
             _ => false,
@@ -502,6 +501,8 @@ pub struct Link<'a, P> {
     /// MessageID of the PS_RDY that ended a power role swap.
     swapped_by: Option<u8>,
     assembler: Assembler,
+    /// Kept here because passing them through every step costs a lot of code.
+    pub(crate) words: Objects,
     pub discovery: Discovery,
     /// Applies the mandatory hard-reset rules even inside a query or chunk
     /// transfer (§7.30.7.3). Keep in step with the policy engine.
@@ -541,6 +542,7 @@ impl<'a, P: Phy> Link<'a, P> {
             rx_id: None,
             swapped_by: None,
             assembler: Assembler::new(),
+            words: Objects::default(),
             discovery: Discovery::new(),
             contract: Contract::Default,
             epr: false,
@@ -627,8 +629,8 @@ impl<'a, P: Phy> Link<'a, P> {
     /// then.
     pub(crate) fn may_cross(&self, frame: &Frame) -> bool {
         match frame {
-            Frame::Complete(Packet::Data(D::VendorDefined, words)) => {
-                let header = VdmHeader(words.as_slice()[0]);
+            Frame::Complete(Packet::Data(D::VendorDefined)) => {
+                let header = VdmHeader(self.words()[0]);
                 if header.is_structured() {
                     header.command() == vdm::Command::Attention
                 } else {
@@ -661,6 +663,7 @@ impl<'a, P: Phy> Link<'a, P> {
         start.copy_from_slice(block);
         let new = Crossed {
             packet,
+            words: self.words,
             len: block.len(),
             data,
             answer_by: self.last_sop + timers::RECEIVER_RESPONSE,
@@ -673,6 +676,7 @@ impl<'a, P: Phy> Link<'a, P> {
             let header = ExtendedHeader::unchunked(crossed.len as u16);
             (self.assembler.push(kind.bits(), header, crossed.data())).ok()?;
         }
+        self.words = crossed.words;
         self.answer_by = Some(crossed.answer_by);
         Some(Frame::Complete(crossed.packet))
     }
@@ -680,7 +684,7 @@ impl<'a, P: Phy> Link<'a, P> {
     /// The message that was set aside, if it is a VDM.
     pub(crate) fn take_vdm(&mut self) -> Option<Crossed> {
         self.crossed
-            .take_if(|c| matches!(c.packet, Packet::Data(D::VendorDefined, _)))
+            .take_if(|c| matches!(c.packet, Packet::Data(D::VendorDefined)))
     }
 
     /// The sender of the last frame does not expect an answer any more
@@ -1098,6 +1102,17 @@ impl<'a, P: Phy> Link<'a, P> {
         self.send(&buf[..len], TxMode::Normal).await
     }
 
+    /// The objects of the last [`Packet::Data`].
+    pub fn words(&self) -> &[u32] {
+        self.words.as_slice()
+    }
+
+    /// The same as a copy to keep.
+    pub fn objects(&self) -> Objects {
+        self.words
+    }
+
+    /// The data of the last [`Packet::Extended`].
     pub fn block(&self) -> &[u8] {
         self.assembler.data()
     }
@@ -1312,7 +1327,8 @@ impl<'a, P: Phy> Link<'a, P> {
                         Packet::Control(c)
                     }
                     (MessageType::Data(d), Body::Data(words)) if expected_chunk == 0 => {
-                        Packet::Data(d, words)
+                        self.words = words;
+                        Packet::Data(d)
                     }
                     (MessageType::Extended(x), Body::Extended { header, .. })
                         if header.chunked() && header.request_chunk() =>
@@ -1408,7 +1424,8 @@ impl<'a, P: Phy> Link<'a, P> {
             let frame = match (kind, msg.body) {
                 (MessageType::Control(c), Body::Control) => Frame::Complete(Packet::Control(c)),
                 (MessageType::Data(d), Body::Data(objects)) => {
-                    Frame::Complete(Packet::Data(d, objects))
+                    self.words = objects;
+                    Frame::Complete(Packet::Data(d))
                 }
                 // A legacy partner has no chunk layer. Report the unsupported
                 // type without trying to solicit more data using a Rev 2 header.

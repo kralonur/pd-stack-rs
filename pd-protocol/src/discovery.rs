@@ -372,7 +372,7 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
             Answer::Rejected => return Ok(Answer::Rejected),
             Answer::Timeout(late) => return Ok(Answer::Timeout(late)),
         };
-        decode(query, packet, self.link.block())
+        decode(query, packet, &self.link.words, self.link.block())
             .map(Answer::Got)
             .ok_or(Fault::Protocol)
     }
@@ -398,8 +398,8 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
                     Answer::NotSupported
                 })
             }
-            Ok(Frame::Complete(Packet::Data(D::VendorDefined, words)))
-                if matches_response(request, words) =>
+            Ok(Frame::Complete(Packet::Data(D::VendorDefined)))
+                if matches_response(request, self.link.words()) =>
             {
                 if self.link.last_sop >= until {
                     return Ok(Answer::Timeout(None));
@@ -407,7 +407,7 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
                 let revision = self.link.revision();
                 self.link
                     .discovery
-                    .response(query, words, revision, &mut self.generation)
+                    .response(query, &self.link.words, revision, &mut self.generation)
                     .map(Answer::Got)
                     .ok_or(Fault::Protocol)
             }
@@ -556,22 +556,22 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
             {
                 return Ok(Answer::NotSupported);
             }
-            (CableTx::Vdm(request, _), Packet::Data(D::VendorDefined, words))
-                if matches_response(request, words) =>
+            (CableTx::Vdm(request, _), Packet::Data(D::VendorDefined))
+                if matches_response(request, self.link.words()) =>
             {
                 let cable = self.link.cable.as_mut().ok_or(Fault::CableProtocol)?;
                 let revision = cable.revision.ok_or(Fault::CableProtocol)?;
                 let reply = cable
                     .discovery
-                    .response(query, words, revision, &mut self.generation)
+                    .response(query, &self.link.words, revision, &mut self.generation)
                     .ok_or(Fault::CableProtocol)?;
                 if let Reply::CableIdentity(id) = reply {
                     cable.kind = Some(id.kind());
                 }
                 reply
             }
-            (CableTx::Revision, Packet::Data(D::Revision, words)) => {
-                let &[word] = words.as_slice() else {
+            (CableTx::Revision, Packet::Data(D::Revision)) => {
+                let &[word] = self.link.words() else {
                     return Err(Fault::CableProtocol);
                 };
                 Reply::CableRevision(Revision(word))
@@ -625,16 +625,16 @@ impl Query {
 }
 
 /// None if the packet does not answer the query, or not validly.
-fn decode(query: Query, packet: Packet, block: &[u8]) -> Option<Reply> {
+fn decode(query: Query, packet: Packet, words: &Objects, block: &[u8]) -> Option<Reply> {
     Some(match (query, packet) {
-        (Query::SinkCapabilities, Packet::Data(D::SinkCapabilities, words)) => {
-            Reply::SinkCapabilities(words)
+        (Query::SinkCapabilities, Packet::Data(D::SinkCapabilities)) => {
+            Reply::SinkCapabilities(*words)
         }
         (Query::EprSinkCapabilities, Packet::Extended(X::EprSinkCapabilities)) => {
             Reply::EprSinkCapabilities(epr_pdos(block)?)
         }
-        (Query::SourceCapabilities, Packet::Data(D::SourceCapabilities, words)) => {
-            Reply::SourceCapabilities(words)
+        (Query::SourceCapabilities, Packet::Data(D::SourceCapabilities)) => {
+            Reply::SourceCapabilities(*words)
         }
         (Query::EprSourceCapabilities, Packet::Extended(X::EprSourceCapabilities)) => {
             Reply::EprSourceCapabilities(epr_pdos(block)?)
@@ -646,16 +646,14 @@ fn decode(query: Query, packet: Packet, block: &[u8]) -> Option<Reply> {
         (Query::SourceCapabilitiesExtended, Packet::Extended(X::SourceCapabilitiesExtended)) => {
             Reply::SourceCapabilitiesExtended(SourceCapsExtended::from_block(block)?)
         }
-        (Query::SourceInfo, Packet::Data(D::SourceInfo, words)) => {
+        (Query::SourceInfo, Packet::Data(D::SourceInfo)) => {
             let words = words.as_slice();
             Reply::SourceInfo(SourceInfo {
                 sido1: *words.first()?,
                 sido2: words.get(1).copied(),
             })
         }
-        (Query::Revision, Packet::Data(D::Revision, words)) => {
-            Reply::Revision(Revision(single(words)?))
-        }
+        (Query::Revision, Packet::Data(D::Revision)) => Reply::Revision(Revision(single(words)?)),
         (Query::Status, Packet::Extended(X::Status)) => Reply::Status(Status::from_block(block)?),
         (Query::PpsStatus, Packet::Extended(X::PpsStatus)) => {
             Reply::PpsStatus(PpsStatus::from_block(block)?)
@@ -675,14 +673,14 @@ fn decode(query: Query, packet: Packet, block: &[u8]) -> Option<Reply> {
         (Query::BatteryCapabilities(slot), Packet::Extended(X::BatteryCapabilities)) => {
             Reply::BatteryCapabilities(slot, BatteryCapabilities::from_block(block)?)
         }
-        (Query::BatteryStatus(slot), Packet::Data(D::BatteryStatus, words)) => {
+        (Query::BatteryStatus(slot), Packet::Data(D::BatteryStatus)) => {
             Reply::BatteryStatus(slot, BatteryStatus(single(words)?))
         }
         _ => return None,
     })
 }
 
-fn single(words: Objects) -> Option<u32> {
+fn single(words: &Objects) -> Option<u32> {
     match words.as_slice() {
         &[word] => Some(word),
         _ => None,
@@ -704,8 +702,8 @@ pub fn epr_pdos(block: &[u8]) -> Option<[u32; MAX_PDOS]> {
     Some(raw)
 }
 
-fn matches_response(request: VdmHeader, words: Objects) -> bool {
-    let header = VdmHeader(words.as_slice()[0]);
+fn matches_response(request: VdmHeader, words: &[u32]) -> bool {
+    let header = VdmHeader(words[0]);
     header.is_structured()
         && header.command_type() != CommandType::Req
         && header.svid() == request.svid()
@@ -734,7 +732,7 @@ impl Discovery {
     fn response(
         &mut self,
         query: Query,
-        words: Objects,
+        words: &Objects,
         revision: SpecRevision,
         generation: &mut u32,
     ) -> Option<Reply> {
@@ -750,7 +748,7 @@ impl Discovery {
         let reply = match header.command_type() {
             CommandType::Ack => match query {
                 Query::Svids(_) => {
-                    let page = SvidPage::from_ack(words)?;
+                    let page = SvidPage::from_ack(*words)?;
                     let generation = match self.phase {
                         Phase::Svids(id) if page.ids().next().is_some() => id,
                         Phase::More(id) => id,
@@ -767,15 +765,15 @@ impl Discovery {
                         page,
                     })
                 }
-                Query::Modes(id) => Reply::Modes(id, Modes::from_ack(words)?),
+                Query::Modes(id) => Reply::Modes(id, Modes::from_ack(*words)?),
                 _ => {
                     let (reply, modal) = match target {
                         Target::Partner => {
-                            let id = Identity::from_ack(words)?;
+                            let id = Identity::from_ack(*words)?;
                             (Reply::Identity(id), id.header().alternate_modes())
                         }
                         Target::Cable => {
-                            let id = CableIdentity::from_ack(words, revision)?;
+                            let id = CableIdentity::from_ack(*words, revision)?;
                             (
                                 Reply::CableIdentity(id),
                                 id.identity().header().alternate_modes(),

@@ -589,9 +589,10 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
         self.mode_event(ModeEvent::VendorMessageSent(target));
         let until = self.link.last_cable + timers::VDM_RESPONSE;
         match self.response_frame(until, Receive::Cable(plug, 0)).await {
-            Ok(Frame::Cable(_, Packet::Data(D::VendorDefined, words)))
-                if is_vendor(words, message.svid()) =>
+            Ok(Frame::Cable(_, Packet::Data(D::VendorDefined)))
+                if is_vendor(self.link.words(), message.svid()) =>
             {
+                let words = self.link.words;
                 self.mode_event(ModeEvent::VendorMessage(target, VendorMessage(words)));
                 Ok(())
             }
@@ -632,11 +633,11 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
                 None => Receive::Answer,
             };
             return match self.wait_frame(until, expected).await {
-                Ok(Frame::Complete(Packet::Data(D::VendorDefined, words)))
-                    if answers(request, words) =>
+                Ok(Frame::Complete(Packet::Data(D::VendorDefined)))
+                    if answers(request, self.link.words()) =>
                 {
                     Ok(if self.link.last_sop < until {
-                        vdm_answer(words)
+                        vdm_answer(self.link.words())
                     } else {
                         Err(ModeError::Timeout)
                     })
@@ -674,8 +675,8 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
                     {
                         Ok(Err(ModeError::NotSupported))
                     }
-                    Packet::Data(D::VendorDefined, words) if answers(request, words) => {
-                        Ok(vdm_answer(words))
+                    Packet::Data(D::VendorDefined) if answers(request, self.link.words()) => {
+                        Ok(vdm_answer(self.link.words()))
                     }
                     _ => Err(Fault::CableProtocol),
                 }
@@ -903,8 +904,8 @@ async fn within<P: Phy, T>(
 }
 
 /// The same SVID and command, and for a mode the same position (§8.6.4).
-fn answers(request: VdmHeader, words: Objects) -> bool {
-    let header = VdmHeader(words.as_slice()[0]);
+fn answers(request: VdmHeader, words: &[u32]) -> bool {
+    let header = VdmHeader(words[0]);
     let same_mode = match request.command() {
         Command::EnterMode | Command::ExitMode => {
             header.object_position() == request.object_position()
@@ -918,11 +919,8 @@ fn answers(request: VdmHeader, words: Objects) -> bool {
         && same_mode
 }
 
-fn vdm_answer(words: Objects) -> Result<VdmAnswer, ModeError> {
-    let (header, vdos) = words
-        .as_slice()
-        .split_first()
-        .ok_or(ModeError::Interrupted)?;
+fn vdm_answer(words: &[u32]) -> Result<VdmAnswer, ModeError> {
+    let (header, vdos) = words.split_first().ok_or(ModeError::Interrupted)?;
     Ok(match VdmHeader(*header).command_type() {
         CommandType::Ack => VdmAnswer::Ack(Objects::new(vdos).unwrap_or_default()),
         CommandType::Busy => VdmAnswer::Busy,
@@ -930,7 +928,7 @@ fn vdm_answer(words: Objects) -> Result<VdmAnswer, ModeError> {
     })
 }
 
-fn is_vendor(words: Objects, svid: u16) -> bool {
-    let header = VdmHeader(words.as_slice()[0]);
+fn is_vendor(words: &[u32], svid: u16) -> bool {
+    let header = VdmHeader(words[0]);
     !header.is_structured() && header.svid() == svid
 }

@@ -239,12 +239,13 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
     /// goes on. There is no way to answer it.
     pub(crate) fn pass_on(&mut self, crossed: Crossed) {
         match crossed.packet {
-            Packet::Data(D::VendorDefined, words) => {
-                let header = VdmHeader(words.as_slice()[0]);
+            Packet::Data(D::VendorDefined) => {
+                let words = crossed.words.as_slice();
+                let header = VdmHeader(words[0]);
                 if header.is_structured() {
-                    self.incoming_attention(header, &words.as_slice()[1..]);
+                    self.incoming_attention(header, &words[1..]);
                 } else {
-                    self.crossed_vendor(words);
+                    self.crossed_vendor(crossed.words);
                 }
             }
             Packet::Extended(kind) => {

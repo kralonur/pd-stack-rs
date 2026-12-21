@@ -5,7 +5,6 @@ use embassy_time::Instant;
 use pd_message::SpecRevision;
 use pd_message::enter_usb::EnterUsb;
 use pd_message::header::{ControlType as C, DataType as D};
-use pd_message::message::Objects;
 use pd_message::vdm::CableKind;
 use pd_phy::Phy;
 use pd_phy::TxMode::{self, Normal};
@@ -132,11 +131,8 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
     }
 
     /// PE_UEU_Enter_USB_Received
-    pub(crate) async fn incoming_enter_usb(
-        &mut self,
-        words: Objects,
-    ) -> Result<(), Fault<P::Error>> {
-        let &[raw] = words.as_slice() else {
+    pub(crate) async fn incoming_enter_usb(&mut self) -> Result<(), Fault<P::Error>> {
+        let &[raw] = self.link.words() else {
             return Err(Fault::Protocol);
         };
         let answer = match self.host.enter_usb(EnterUsb::from_raw(raw)) {

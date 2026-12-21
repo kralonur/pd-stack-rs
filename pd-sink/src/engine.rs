@@ -427,8 +427,8 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
     ) -> Result<State, Fault<P::Error>> {
         let mut raw = [0; MAX_PDOS];
         match (mode, packet) {
-            (Mode::Spr, Packet::Data(D::SourceCapabilities, objects)) => {
-                let pdos = objects.as_slice();
+            (Mode::Spr, Packet::Data(D::SourceCapabilities)) => {
+                let pdos = self.port.link.words();
                 raw[..pdos.len()].copy_from_slice(pdos);
             }
             (Mode::Epr, Packet::Extended(X::EprSourceCapabilities)) => {
@@ -1048,8 +1048,8 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
                     .evaluate(self.ready.source.mode(), Some(self.ready.active), packet)
                     .await;
             }
-            (Command::GetSprOffer, Packet::Data(D::SourceCapabilities, words)) => {
-                Event::SprOffer(words)
+            (Command::GetSprOffer, Packet::Data(D::SourceCapabilities)) => {
+                Event::SprOffer(self.port.link.objects())
             }
             (Command::GetEprOffer, Packet::Extended(X::EprSourceCapabilities)) => {
                 Event::EprOffer(epr_pdos(self.port.link.block()).ok_or(Fault::Protocol)?)
@@ -1219,8 +1219,8 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
                 self.event(Event::NotSupported);
                 return Ok(self.deferred());
             }
-            Packet::Data(D::EprMode, words)
-                if epr_action(words.as_slice()) == Some(Action::EnterAcknowledged) => {}
+            Packet::Data(D::EprMode)
+                if epr_action(self.port.link.words()) == Some(Action::EnterAcknowledged) => {}
             _ => return Err(Fault::Protocol),
         }
         loop {
@@ -1229,7 +1229,7 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
                 Packet::Control(C::VconnSwap) => {
                     self.incoming_vconn().await.map_err(Fault::during_ams)?
                 }
-                Packet::Data(D::EprMode, words) => match epr_action(words.as_slice()) {
+                Packet::Data(D::EprMode) => match epr_action(self.port.link.words()) {
                     Some(Action::EnterSucceeded) => {
                         self.event(Event::EnteredEpr);
                         return Ok(State::Waiting(Mode::Epr, Some(self.ready.active)));
@@ -1309,7 +1309,7 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
             return Ok(State::Ready);
         };
         match packet {
-            Packet::Data(D::SourceCapabilities, _) | Packet::Extended(X::EprSourceCapabilities) => {
+            Packet::Data(D::SourceCapabilities) | Packet::Extended(X::EprSourceCapabilities) => {
                 return self
                     .evaluate(self.ready.source.mode(), Some(self.ready.active), packet)
                     .await;
@@ -1372,7 +1372,7 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
                     return self.leave().await;
                 }
             }
-            Packet::Data(D::EprMode, words) => match epr_action(words.as_slice()) {
+            Packet::Data(D::EprMode) => match epr_action(self.port.link.words()) {
                 Some(Action::Exit) if self.ready.source.mode() == Mode::Epr => {
                     return Ok(self.exit());
                 }
@@ -1407,16 +1407,16 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
                     self.port.unsupported().await?;
                 }
             }
-            Packet::Data(D::Alert, words) => {
-                let alert = Alert(words.as_slice()[0]);
+            Packet::Data(D::Alert) => {
+                let alert = Alert(self.port.link.words()[0]);
                 if alert.update_discovery() {
                     self.port.link.discovery.phase = Phase::Identity;
                 }
                 self.event(Event::Alert(alert))
             }
-            Packet::Data(D::Bist, words) => {
+            Packet::Data(D::Bist) => {
                 if matches!(self.ready.active.pdo(), SourcePdo::Fixed(p) if p.is_vsafe5v()) {
-                    self.port.bist(words.as_slice()[0] >> 28).await?;
+                    self.port.bist(self.port.link.words()[0] >> 28).await?;
                 }
             }
             // The late answer to a vendor message, a payload or an Alert.
@@ -1425,8 +1425,8 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
                 return Ok(self.deferred());
             }
             Packet::Control(C::Accept | C::Wait | C::Reject | C::PsRdy)
-            | Packet::Data(D::SinkCapabilities, _) => return Err(Fault::Protocol),
-            Packet::Data(D::SourceInfo | D::Revision | D::BatteryStatus, _)
+            | Packet::Data(D::SinkCapabilities) => return Err(Fault::Protocol),
+            Packet::Data(D::SourceInfo | D::Revision | D::BatteryStatus)
             | Packet::Extended(
                 X::Status
                 | X::PpsStatus

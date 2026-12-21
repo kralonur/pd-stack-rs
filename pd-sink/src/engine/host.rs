@@ -35,7 +35,7 @@ impl<Dpm: Policy> Host for Local<'_, Dpm> {
     }
 
     fn urgent(&self, command: Command) -> Option<Urgent> {
-        (command == Command::HardReset).then_some(Urgent::HardReset)
+        matches!(command, Command::HardReset).then_some(Urgent::HardReset)
     }
 
     fn notify(&mut self, notice: Notice) {

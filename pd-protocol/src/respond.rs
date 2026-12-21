@@ -4,7 +4,6 @@
 use pd_message::SpecRevision;
 use pd_message::country::{CountryCodes, CountryInfo};
 use pd_message::header::{ControlType as C, DataType as D, ExtendedType as X};
-use pd_message::message::Objects;
 use pd_message::status::{
     Alert, BatteryCapabilities, BatterySnapshot, BatteryStatus, ManufacturerInfo, Revision, Status,
 };
@@ -22,7 +21,7 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
         let rev3 = self.link.revision() == SpecRevision::Rev3;
         match packet {
             // New data and extended types are not PD 2.0 AMSs (§6.7.1).
-            Packet::Data(D::Alert | D::EprMode | D::GetCountryInfo, _) | Packet::Extended(_)
+            Packet::Data(D::Alert | D::EprMode | D::GetCountryInfo) | Packet::Extended(_)
                 if !rev3 =>
             {
                 self.unsupported().await?
@@ -34,8 +33,8 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
             }
             Packet::Control(C::GetStatus) if rev3 => self.give_status().await?,
             Packet::Control(C::GetCountryCodes) if rev3 => self.give_country_codes().await?,
-            Packet::Data(D::GetCountryInfo, words) => {
-                let &[request] = words.as_slice() else {
+            Packet::Data(D::GetCountryInfo) => {
+                let &[request] = self.link.words() else {
                     return Err(Fault::Protocol);
                 };
                 self.give_country_info(request).await?
@@ -44,14 +43,14 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
                 self.give_battery(kind).await?
             }
             Packet::Extended(X::GetManufacturerInfo) => self.give_manufacturer().await?,
-            Packet::Data(D::VendorDefined, words) => self.incoming_vdm(words).await?,
+            Packet::Data(D::VendorDefined) => self.incoming_vdm().await?,
             Packet::Extended(message) => match PayloadKind::from_type(message) {
                 Some(kind) => self.incoming_payload(kind).await?,
                 None => return Ok(Some(packet)),
             },
             // A DFP never receives it (Table 7.4).
-            Packet::Data(D::EnterUsb, words) if rev3 && !self.link.is_dfp() => {
-                self.incoming_enter_usb(words).await?
+            Packet::Data(D::EnterUsb) if rev3 && !self.link.is_dfp() => {
+                self.incoming_enter_usb().await?
             }
             other => return Ok(Some(other)),
         }
@@ -195,7 +194,8 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
         }
     }
 
-    async fn incoming_vdm(&mut self, objects: Objects) -> Result<(), Fault<P::Error>> {
+    async fn incoming_vdm(&mut self) -> Result<(), Fault<P::Error>> {
+        let objects = self.link.words;
         let words = objects.as_slice();
         let header = VdmHeader(words[0]);
         if !header.is_structured() {

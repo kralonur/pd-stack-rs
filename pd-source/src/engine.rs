@@ -628,12 +628,12 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
     // ---- Negotiation ----
 
     async fn negotiate(&mut self, packet: Packet) -> Outcome<P::Error, S::Error> {
-        let (rdo, echo) = match (self.session.mode, &packet) {
-            (Mode::Spr, Packet::Data(D::Request, words)) => match *words.as_slice() {
+        let (rdo, echo) = match (self.session.mode, packet) {
+            (Mode::Spr, Packet::Data(D::Request)) => match *self.port.link.words() {
                 [rdo] => (Rdo(rdo), None),
                 _ => return Err(Fault::Protocol.into()),
             },
-            (Mode::Epr, Packet::Data(D::EprRequest, words)) => match *words.as_slice() {
+            (Mode::Epr, Packet::Data(D::EprRequest)) => match *self.port.link.words() {
                 [rdo, pdo] => (Rdo(rdo), Some(pdo)),
                 _ => return Err(Fault::Protocol.into()),
             },
@@ -1521,8 +1521,8 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
         };
         let rev3 = self.rev3();
         match packet {
-            Packet::Data(D::Request, _) => return self.negotiate(packet).await,
-            Packet::Data(D::EprRequest, _) if self.config.epr => {
+            Packet::Data(D::Request) => return self.negotiate(packet).await,
+            Packet::Data(D::EprRequest) if self.config.epr => {
                 return self.negotiate(packet).await;
             }
             Packet::Control(C::GetSourceCap) => match self.session.mode {
@@ -1537,7 +1537,7 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
                         .await?;
                 }
             },
-            Packet::Data(D::EprMode, words) => match epr_action(words.as_slice()) {
+            Packet::Data(D::EprMode) => match epr_action(self.port.link.words()) {
                 Some(Action::Enter { .. }) if self.session.mode == Mode::Spr => {
                     return within_ams(self.enter_epr().await);
                 }
@@ -1632,17 +1632,17 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
             Packet::Control(C::FrSwap) if rev3 && self.sink.fast_swap() => {
                 return Err(Fault::HardRequired.into());
             }
-            Packet::Data(D::Alert, words) => {
-                let alert = Alert(words.as_slice()[0]);
+            Packet::Data(D::Alert) => {
+                let alert = Alert(self.port.link.words()[0]);
                 if alert.update_discovery() {
                     self.port.link.discovery.phase = Phase::Identity;
                 }
                 self.event(Event::Alert(alert));
             }
-            Packet::Data(D::Bist, words) => {
+            Packet::Data(D::Bist) => {
                 let pdo = self.session.active.map(|a| a.pdo());
                 if matches!(pdo, Some(SourcePdo::Fixed(p)) if p.is_vsafe5v()) {
-                    self.port.bist(words.as_slice()[0] >> 28).await?;
+                    self.port.bist(self.port.link.words()[0] >> 28).await?;
                 }
             }
             // The late answer to a vendor message, a payload or an Alert.
@@ -1652,13 +1652,13 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
             }
             // Answers to questions nobody asked (Table 7.1).
             Packet::Control(C::Accept | C::Wait | C::Reject | C::PsRdy)
-            | Packet::Data(D::SinkCapabilities, _) => return Err(Fault::Protocol.into()),
-            Packet::Data(D::SourceCapabilities, _) | Packet::Extended(X::EprSourceCapabilities)
+            | Packet::Data(D::SinkCapabilities) => return Err(Fault::Protocol.into()),
+            Packet::Data(D::SourceCapabilities) | Packet::Extended(X::EprSourceCapabilities)
                 if N::DUAL_ROLE =>
             {
                 return Err(Fault::Protocol.into());
             }
-            Packet::Data(D::SourceInfo | D::Revision | D::BatteryStatus, _)
+            Packet::Data(D::SourceInfo | D::Revision | D::BatteryStatus)
             | Packet::Extended(
                 X::Status
                 | X::PpsStatus

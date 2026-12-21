@@ -51,7 +51,7 @@ impl Response {
     }
 }
 
-impl<P: Phy, H: Host> Exchange<'_, P, H> {
+impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
     /// Answer a request that does not depend on the power role. Returns the
     /// packet if it is not one of those.
     pub async fn respond(&mut self, packet: Packet) -> Result<Option<Packet>, Fault<P::Error>> {
@@ -125,7 +125,7 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
             Response::Status(status) if sent.is_ok() => {
                 self.host.notify(Notice::StatusSent(status));
             }
-            Response::Svids(_, next) if sent.is_ok() => self.svid_page = next,
+            Response::Svids(_, next) if sent.is_ok() => *self.svid_page = next,
             // A lost GoodCRC does not undo it: the DFP has most likely seen the
             // ACK, and if not, it may enter or exit the mode again.
             Response::Entered(_, mode) => {
@@ -274,7 +274,7 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
         if header.is_discover_identity() && words.len() == 1 {
             self.link.discovery.version = self.link.discovery.version.min(version);
             // The list of SVIDs starts again (§8.6.2).
-            self.svid_page = 0;
+            *self.svid_page = 0;
             // PD 2.0 Table 6-41: a DFP never acknowledges.
             let answers = self.link.revision() != SpecRevision::Rev2 || !self.link.is_dfp();
             if answers && let Some((ack, len)) = self.host.identity(version) {

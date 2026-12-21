@@ -175,17 +175,16 @@ pub async fn run<P: DualRolePhy, S: Supply, Dpm: Policy>(
             Start::HardReset { .. } => PowerEvent::SwapAborted(role),
             _ => PowerEvent::Role(role),
         });
-        let handover;
-        (connection, handover) = match role {
+        let handover = match role {
             PowerRole::Sink => {
                 let setup = port.sink;
-                pd_sink::dual::serve(connection, policy, &mut port, setup, start)
+                pd_sink::dual::serve(&mut connection, policy, &mut port, setup, start)
                     .await
                     .map_err(Error::Sink)?
             }
             PowerRole::Source => {
                 let setup = port.source;
-                pd_source::dual::serve(connection, supply, policy, &mut port, setup, start)
+                pd_source::dual::serve(&mut connection, supply, policy, &mut port, setup, start)
                     .await
                     .map_err(Error::Source)?
             }

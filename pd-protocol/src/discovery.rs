@@ -27,7 +27,7 @@ use crate::{
     CablePlug, CableSyncError, DiscoveryTarget as Target, MAX_PDOS, Query, Reply, Svids, timers,
 };
 
-impl<P: Phy, H: Host> Exchange<'_, P, H> {
+impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
     /// Hand VCONN over after Accept, sent or received. `enable` when this port
     /// is not the present VCONN Source.
     async fn handoff(&mut self, enable: bool) -> Result<(), Fault<P::Error>> {
@@ -201,7 +201,7 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
     /// or UFP with Rd, without modes or a waiting command (§§7.1.3, 8.7.3).
     pub async fn hard_reset(&mut self) -> Result<(), Fault<P::Error>> {
         self.link.hard_reset();
-        self.svid_page = 0;
+        *self.svid_page = 0;
         self.end_modes(|_| true);
         if let Some(command) = self.queued.take() {
             self.failed(&command);
@@ -409,7 +409,7 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
                 let revision = self.link.revision();
                 self.link
                     .discovery
-                    .response(query, &self.link.words, revision, &mut self.generation)
+                    .response(query, &self.link.words, revision, self.generation)
                     .map(Answer::Got)
                     .ok_or(Fault::Protocol)
             }
@@ -565,7 +565,7 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
                 let revision = cable.revision.ok_or(Fault::CableProtocol)?;
                 let reply = cable
                     .discovery
-                    .response(query, &self.link.words, revision, &mut self.generation)
+                    .response(query, &self.link.words, revision, self.generation)
                     .ok_or(Fault::CableProtocol)?;
                 if let Reply::CableIdentity(id) = reply {
                     cable.kind = Some(id.kind());

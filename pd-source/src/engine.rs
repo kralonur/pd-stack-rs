@@ -53,9 +53,18 @@ pub async fn run<P: SourcePhy, S: Supply, Dpm: Policy>(
     config: Config,
 ) -> Result<Infallible, Error<P::Error, S::Error>> {
     let setup = check::<P, Dpm>(policy, config, false).ok_or(Error::InvalidConfig)?;
-    let connection = Connection::new(phy, Roles::SOURCE);
+    let mut connection = Connection::new(phy, Roles::SOURCE);
     let start = Start::Attached;
-    match serve(connection, supply, policy, &mut SourceOnly, setup, start).await {
+    match serve(
+        &mut connection,
+        supply,
+        policy,
+        &mut SourceOnly,
+        setup,
+        start,
+    )
+    .await
+    {
         Err(error) => Err(error),
         Ok(_) => unreachable!("only a dual-role port changes its power role"),
     }
@@ -111,14 +120,14 @@ pub(crate) fn check<P: SourcePhy, Dpm: Policy>(
 
 /// One stretch as a source. It only ends without an error when a dual-role port
 /// is about to become the sink.
-pub(crate) async fn serve<'c, P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>>(
-    mut connection: Connection<'c, P>,
+pub(crate) async fn serve<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>>(
+    connection: &mut Connection<'_, P>,
     supply: &mut S,
     policy: &mut Dpm,
     sink: &mut N,
     setup: Setup,
     start: Start,
-) -> Result<(Connection<'c, P>, Handover), Error<P::Error, S::Error>> {
+) -> Result<Handover, Error<P::Error, S::Error>> {
     let config = setup.config;
     let link = &mut connection.link;
     // The last attachment may have ended with other roles.
@@ -140,7 +149,7 @@ pub(crate) async fn serve<'c, P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<
         fast_swap: sink.fast_swap(),
     };
     let mut engine = Engine {
-        port: Exchange::resume(connection, host),
+        port: Exchange::new(connection, host),
         supply,
         sink,
         config,
@@ -170,7 +179,7 @@ pub(crate) async fn serve<'c, P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<
             if let Some(command) = engine.port.queued.take() {
                 engine.port.refuse(command);
             }
-            return Ok((engine.port.suspend(), handover));
+            return Ok(handover);
         }
         engine.apply_contract();
         let mut result = match state {
@@ -325,7 +334,7 @@ impl Session {
 }
 
 struct Engine<'c, 'a, P, S, Dpm: Policy, N> {
-    port: Exchange<'c, P, Local<'a, Dpm>>,
+    port: Exchange<'a, 'c, P, Local<'a, Dpm>>,
     supply: &'a mut S,
     sink: &'a mut N,
     config: Config,

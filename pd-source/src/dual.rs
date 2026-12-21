@@ -145,13 +145,13 @@ impl Setup {
 }
 
 /// Run the source until its role in the connection ends, or the connection does.
-pub async fn serve<'c, P: SourcePhy, S: Supply, D: Policy, N: SinkHalf<D>>(
-    connection: Connection<'c, P>,
+pub async fn serve<P: SourcePhy, S: Supply, D: Policy, N: SinkHalf<D>>(
+    connection: &mut Connection<'_, P>,
     supply: &mut S,
     policy: &mut D,
     sink: &mut N,
     setup: Setup,
     start: Start,
-) -> Result<(Connection<'c, P>, Handover), Error<P::Error, S::Error>> {
+) -> Result<Handover, Error<P::Error, S::Error>> {
     crate::engine::serve(connection, supply, policy, sink, setup, start).await
 }

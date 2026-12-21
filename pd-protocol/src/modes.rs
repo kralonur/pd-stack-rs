@@ -314,7 +314,7 @@ impl Attentions {
     }
 }
 
-impl<P: Phy, H: Host> Exchange<'_, P, H> {
+impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
     /// Are any modes active between the port partners?
     pub fn partner_modes(&self) -> bool {
         (self.modes.iter()).any(|m| m.target == ModeTarget::Partner)
@@ -756,7 +756,7 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
                 if modes.is_empty() {
                     VdmAnswer::Nak
                 } else {
-                    let (words, len, next) = SvidModes::svids_ack(modes, self.svid_page, version);
+                    let (words, len, next) = SvidModes::svids_ack(modes, *self.svid_page, version);
                     let words = Objects::new(&words[..len]).unwrap_or_default();
                     return Ok(Response::Svids(words, next));
                 }
@@ -785,7 +785,7 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
                         || self.modes.has_svid(ModeTarget::Partner, request.svid())) =>
             {
                 let until = self.link.last_sop + timers::VDM_ANSWER;
-                within(&mut self.link, until, self.host.svid_command(request, vdos))
+                within(self.link, until, self.host.svid_command(request, vdos))
                     .await?
                     .unwrap_or(VdmAnswer::Busy)
             }
@@ -814,13 +814,9 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
         self.end_modes(|m| m == mode);
         let decision = if self.modes.has_room() {
             let until = self.link.last_sop + timers::MODE_ANSWER;
-            within(
-                &mut self.link,
-                until,
-                self.host.enter_mode(mode, vdo.copied()),
-            )
-            .await?
-            .unwrap_or(ModeDecision::Busy)
+            within(self.link, until, self.host.enter_mode(mode, vdo.copied()))
+                .await?
+                .unwrap_or(ModeDecision::Busy)
         } else {
             ModeDecision::Busy
         };
@@ -854,7 +850,7 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
         self.end_modes(affected);
         // Late is better than never: the DFP leaves the mode in any case.
         let until = self.link.last_sop + timers::MODE_ANSWER;
-        within(&mut self.link, until, self.host.pins_safe()).await?;
+        within(self.link, until, self.host.pins_safe()).await?;
         Ok(VdmAnswer::Ack(Objects::default()))
     }
 }

@@ -108,12 +108,12 @@ impl<'a> Setup<'a> {
 }
 
 /// Run the sink until its role in the connection ends, or the connection does.
-pub async fn serve<'c, P: SinkPhy, D: Policy, S: SourceHalf<D>>(
-    connection: Connection<'c, P>,
+pub async fn serve<P: SinkPhy, D: Policy, S: SourceHalf<D>>(
+    connection: &mut Connection<'_, P>,
     policy: &mut D,
     source: &mut S,
     setup: Setup<'_>,
     start: Start,
-) -> Result<(Connection<'c, P>, Handover), Error<P::Error>> {
+) -> Result<Handover, Error<P::Error>> {
     crate::engine::serve(connection, policy, source, setup, start).await
 }

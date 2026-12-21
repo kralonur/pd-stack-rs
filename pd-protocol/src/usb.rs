@@ -62,7 +62,7 @@ fn failed<E>(fault: Fault<E>) -> Fault<E> {
     }
 }
 
-impl<P: Phy, H: Host> Exchange<'_, P, H> {
+impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
     /// Only a DFP sends Enter_USB, to its partner or to an active cable (§6.4.7).
     pub fn can_enter_usb(&self, target: ModeTarget) -> bool {
         let cable = || {
@@ -190,7 +190,7 @@ impl<P: Phy, H: Host> Exchange<'_, P, H> {
         let accepted = self.link.last_sop;
         self.end_modes(|_| true);
         self.link.discovery.phase = Phase::Identity;
-        self.svid_page = 0;
+        *self.svid_page = 0;
         self.host.notify(Notice::DataReset(DataReset::Started));
         if self.link.is_dfp() {
             self.restart_cable(accepted).await?;

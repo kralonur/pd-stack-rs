@@ -38,8 +38,16 @@ pub async fn run<P: SinkPhy, Dpm: Policy>(
     config: Config<'_>,
 ) -> Result<Infallible, Error<P::Error>> {
     let setup = check::<P, Dpm>(policy, config, false).ok_or(Error::InvalidConfig)?;
-    let connection = Connection::new(phy, Roles::SINK);
-    match serve(connection, policy, &mut SinkOnly, setup, Start::Attached).await {
+    let mut connection = Connection::new(phy, Roles::SINK);
+    match serve(
+        &mut connection,
+        policy,
+        &mut SinkOnly,
+        setup,
+        Start::Attached,
+    )
+    .await
+    {
         Err(error) => Err(error),
         Ok(_) => unreachable!("only a dual-role port changes its power role"),
     }
@@ -93,13 +101,13 @@ pub(crate) fn check<'a, P: SinkPhy, Dpm: Policy>(
 
 /// One stretch as a sink. It only ends without an error when a dual-role port
 /// is about to become the source.
-pub(crate) async fn serve<'c, P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>>(
-    mut connection: Connection<'c, P>,
+pub(crate) async fn serve<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>>(
+    connection: &mut Connection<'_, P>,
     policy: &mut Dpm,
     source: &mut S,
     setup: Setup<'_>,
     start: Start,
-) -> Result<(Connection<'c, P>, Handover), Error<P::Error>> {
+) -> Result<Handover, Error<P::Error>> {
     if start == Start::Attached {
         let phy = &mut *connection.link.phy;
         phy.wait_for_vbus(true).await.map_err(Error::Phy)?;
@@ -116,7 +124,7 @@ pub(crate) async fn serve<'c, P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>>(
         identity: setup.identity,
     };
     let mut engine = Engine {
-        port: Exchange::resume(connection, host),
+        port: Exchange::new(connection, host),
         source,
         config: setup.config,
         button_down: false,
@@ -151,7 +159,7 @@ pub(crate) async fn serve<'c, P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>>(
             if let Some(command) = engine.port.queued.take() {
                 engine.port.refuse(command);
             }
-            return Ok((engine.port.suspend(), handover));
+            return Ok(handover);
         }
         // An exchange that was cut off leaves a due retry as it was.
         let retry = engine.retry;
@@ -189,7 +197,7 @@ pub(crate) async fn serve<'c, P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>>(
 }
 
 struct Engine<'c, 'a, P, Dpm: Policy, S> {
-    port: Exchange<'c, P, Local<'a, Dpm>>,
+    port: Exchange<'a, 'c, P, Local<'a, Dpm>>,
     source: &'a mut S,
     config: Config<'a>,
     // An acknowledged UFP press requires a release on this attachment (§6.4.5.3).

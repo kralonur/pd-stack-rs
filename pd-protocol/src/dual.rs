@@ -61,26 +61,16 @@ impl<'a, P: Phy> Connection<'a, P> {
     }
 }
 
-impl<'a, P: Phy, H: Host> Exchange<'a, P, H> {
-    /// Take over a connection.
-    pub fn resume(connection: Connection<'a, P>, host: H) -> Self {
+impl<'l, 'a, P: Phy, H: Host> Exchange<'l, 'a, P, H> {
+    /// Serve a connection for a while.
+    pub fn new(connection: &'l mut Connection<'a, P>, host: H) -> Self {
         Self {
-            link: connection.link,
+            link: &mut connection.link,
             host,
             queued: None,
-            generation: connection.generation,
-            modes: connection.modes,
-            svid_page: connection.svid_page,
-        }
-    }
-
-    /// Give it to the other engine.
-    pub fn suspend(self) -> Connection<'a, P> {
-        Connection {
-            link: self.link,
-            generation: self.generation,
-            modes: self.modes,
-            svid_page: self.svid_page,
+            generation: &mut connection.generation,
+            modes: &mut connection.modes,
+            svid_page: &mut connection.svid_page,
         }
     }
 

@@ -71,7 +71,7 @@ pub enum PayloadAnswer {
     NotSupported,
 }
 
-impl<P: Phy, H: Host> Exchange<'_, P, H> {
+impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
     pub fn can_send_payload(&self, target: ModeTarget, kind: PayloadKind) -> bool {
         let block = self.host.payload(target, kind);
         (1..=MAX_EXTENDED_MSG_LEN).contains(&block.len())

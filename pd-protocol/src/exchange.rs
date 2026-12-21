@@ -137,22 +137,22 @@ pub enum Answer<T> {
     Timeout(Option<Kept>),
 }
 
-/// A [`Link`] together with the policy that owns it. An engine takes it over
-/// with [`Exchange::resume`].
-pub struct Exchange<'a, P, H: Host> {
-    pub link: Link<'a, P>,
+/// A [`Link`] together with the policy that owns it, for as long as one engine
+/// serves the [`Connection`](crate::Connection).
+pub struct Exchange<'l, 'a, P, H: Host> {
+    pub link: &'l mut Link<'a, P>,
     pub host: H,
     /// One command that arrived during a wait, for revalidation when idle.
     pub queued: Option<H::Command>,
     /// Counts discovery passes per attach, not per reset or VCONN handoff:
     /// neither may revive old IDs.
-    pub(crate) generation: u32,
-    pub(crate) modes: ActiveModes,
+    pub(crate) generation: &'l mut u32,
+    pub(crate) modes: &'l mut ActiveModes,
     /// Next SVID to report to the partner (§8.6.2).
-    pub(crate) svid_page: usize,
+    pub(crate) svid_page: &'l mut usize,
 }
 
-impl<P: Phy, H: Host> Exchange<'_, P, H> {
+impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
     /// Hard Reset preempts any wait (§9.2.4.8), and so does Fast Role Swap once
     /// there is an Explicit Contract (§9.2.20.6.1).
     pub fn preempt(&self, command: H::Command) -> Result<(), Fault<P::Error>> {

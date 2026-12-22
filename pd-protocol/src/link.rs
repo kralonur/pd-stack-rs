@@ -990,6 +990,10 @@ impl<'a, P: Phy> Link<'a, P> {
         }
     }
 
+    pub(crate) fn rev3_plug(&self) -> bool {
+        self.cable.as_ref().and_then(|c| c.revision) == Some(SpecRevision::Rev3)
+    }
+
     pub async fn send_cable(
         &mut self,
         plug: CablePlug,

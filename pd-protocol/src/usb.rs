@@ -105,28 +105,14 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
             self.host.notify(Notice::EnterUsb(target, answer));
             return late.map_or(Ok(!refused(answer)), |kept| Err(Fault::Intervening(kept)));
         };
-        self.link
-            .send_cable(plug, CableTx::EnterUsb(request), mode)
-            .await?;
-        let until = self.link.last_cable + timers::RESPONSE;
-        let answer = match self.response_frame(until, Receive::Cable(plug, 0)).await {
-            Ok(Frame::Cable(header, Packet::Control(kind))) => {
-                let cable = self.link.cable.as_mut().ok_or(Fault::CableProtocol)?;
-                if !cable.latch_revision(header) {
-                    return Err(Fault::CableProtocol);
-                }
-                match kind {
-                    C::Accept => UsbAnswer::Accepted,
-                    C::Reject => UsbAnswer::Rejected,
-                    C::Wait => UsbAnswer::Wait,
-                    C::NotSupported => UsbAnswer::NotSupported,
-                    _ => return Err(Fault::CableProtocol),
-                }
-            }
-            Ok(Frame::Cable(..) | Frame::CableMore(..)) => return Err(Fault::CableProtocol),
-            Err(Fault::Timeout) => UsbAnswer::Timeout,
-            Ok(frame) => return Err(Fault::Intervening(self.link.keep(frame))),
-            Err(e) => return Err(e),
+        let sent = CableTx::EnterUsb(request);
+        let answer = match self.ask_plug(plug, sent, timers::RESPONSE, mode).await? {
+            None => UsbAnswer::Timeout,
+            Some(Packet::Control(C::Accept)) => UsbAnswer::Accepted,
+            Some(Packet::Control(C::Reject)) => UsbAnswer::Rejected,
+            Some(Packet::Control(C::Wait)) => UsbAnswer::Wait,
+            Some(Packet::Control(C::NotSupported)) => UsbAnswer::NotSupported,
+            Some(_) => return Err(Fault::CableProtocol),
         };
         self.host.notify(Notice::EnterUsb(target, answer));
         Ok(!refused(answer))
@@ -193,7 +179,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
 
     async fn perform_data_reset(&mut self) -> Result<(), Fault<P::Error>> {
         let accepted = self.link.last_sop;
-        self.end_modes(|_| true);
+        self.end_modes(&|_| true);
         self.link.discovery.phase = Phase::Identity;
         *self.svid_page = 0;
         self.host.notify(Notice::DataReset(DataReset::Started));

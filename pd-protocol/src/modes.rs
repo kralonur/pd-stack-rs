@@ -326,7 +326,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
     }
 
     /// End some modes and tell the policy.
-    pub fn end_modes(&mut self, which: impl Fn(AltMode) -> bool) {
+    pub fn end_modes(&mut self, which: &dyn Fn(AltMode) -> bool) {
         // What has crossed the end of its mode still belongs to it.
         if let Some(vdm) = self.link.take_vdm() {
             self.pass_on(vdm);
@@ -520,7 +520,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
         let was_active = self.modes.contains(mode);
         let result = self.vdm(target, request, &[], timers::MODE_EXIT, tx).await;
         if !matches!(&result, Err(fault) if fault.unsent()) {
-            self.end_modes(|m| m.target == target && (position == ALL_MODES || m == mode));
+            self.end_modes(&|m| m.target == target && (position == ALL_MODES || m == mode));
             if position != ALL_MODES && !was_active {
                 self.mode_event(ModeEvent::Exited(mode));
             }
@@ -586,22 +586,17 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
         };
         let vdos = Objects::new(message.vdos()).ok_or(Fault::Protocol)?;
         let sent = CableTx::Vdm(message.header(), vdos);
-        self.link.send_cable(plug, sent, tx).await?;
-        self.mode_event(ModeEvent::VendorMessageSent(target));
-        let until = self.link.last_cable + timers::VDM_RESPONSE;
-        match self.response_frame(until, Receive::Cable(plug, 0)).await {
-            Ok(Frame::Cable(_, Packet::Data(D::VendorDefined)))
+        match self.ask_plug(plug, sent, timers::VDM_RESPONSE, tx).await? {
+            Some(Packet::Data(D::VendorDefined))
                 if is_vendor(self.link.words(), message.svid()) =>
             {
                 let words = self.link.words;
                 self.mode_event(ModeEvent::VendorMessage(target, VendorMessage(words)));
-                Ok(())
             }
-            Ok(Frame::Cable(..) | Frame::CableMore(..)) => Err(Fault::CableProtocol),
-            Err(Fault::Timeout) => Ok(()),
-            Ok(frame) => Err(Fault::Intervening(self.link.keep(frame))),
-            Err(e) => Err(e),
+            Some(_) => return Err(Fault::CableProtocol),
+            None => {}
         }
+        Ok(())
     }
 
     /// One structured request and its answer. The inner error is one that the
@@ -660,32 +655,16 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
             };
         };
         let vdos = Objects::new(vdos).ok_or(Fault::Protocol)?;
-        self.link
-            .send_cable(plug, CableTx::Vdm(request, vdos), tx)
-            .await?;
-        let until = self.link.last_cable + timeout;
-        match self.response_frame(until, Receive::Cable(plug, 0)).await {
-            Ok(Frame::Cable(header, packet)) => {
-                let cable = self.link.cable.as_mut().ok_or(Fault::CableProtocol)?;
-                if !cable.latch_revision(header) {
-                    return Err(Fault::CableProtocol);
-                }
-                match packet {
-                    Packet::Control(C::NotSupported)
-                        if cable.revision == Some(SpecRevision::Rev3) =>
-                    {
-                        Ok(Err(ModeError::NotSupported))
-                    }
-                    Packet::Data(D::VendorDefined) if answers(request, self.link.words()) => {
-                        Ok(vdm_answer(self.link.words()))
-                    }
-                    _ => Err(Fault::CableProtocol),
-                }
+        let sent = CableTx::Vdm(request, vdos);
+        match self.ask_plug(plug, sent, timeout, tx).await? {
+            None => Ok(Err(ModeError::Timeout)),
+            Some(Packet::Control(C::NotSupported)) if self.link.rev3_plug() => {
+                Ok(Err(ModeError::NotSupported))
             }
-            Ok(Frame::CableMore(..)) => Err(Fault::CableProtocol),
-            Err(Fault::Timeout) => Ok(Err(ModeError::Timeout)),
-            Ok(frame) => Err(Fault::Intervening(self.link.keep(frame))),
-            Err(e) => Err(e),
+            Some(Packet::Data(D::VendorDefined)) if answers(request, self.link.words()) => {
+                Ok(vdm_answer(self.link.words()))
+            }
+            Some(_) => Err(Fault::CableProtocol),
         }
     }
 
@@ -811,7 +790,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
             position: request.object_position(),
         };
         // The DFP has given up on an earlier attempt, or it would not ask.
-        self.end_modes(|m| m == mode);
+        self.end_modes(&|m| m == mode);
         let decision = if self.modes.has_room() {
             let until = self.link.last_sop + timers::MODE_ANSWER;
             within(self.link, until, self.host.enter_mode(mode, vdo.copied()))
@@ -847,7 +826,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
         if !self.modes.has_svid(ModeTarget::Partner, svid) || !self.modes.iter().any(affected) {
             return Ok(VdmAnswer::Nak);
         }
-        self.end_modes(affected);
+        self.end_modes(&affected);
         // Late is better than never: the DFP leaves the mode in any case.
         let until = self.link.last_sop + timers::MODE_ANSWER;
         within(self.link, until, self.host.pins_safe()).await?;

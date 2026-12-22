@@ -2,7 +2,7 @@
 //! queries, and the data role swap (§9.2.20). VBUS never changes here. The PHY
 //! must opt in to sourcing VCONN and to changing its data role.
 
-use embassy_time::Instant;
+use embassy_time::{Duration, Instant};
 use pd_message::country::{CountryCodes, CountryInfo};
 use pd_message::extended::ExtendedControl;
 use pd_message::header::{ControlType as C, DataType as D, ExtendedType as X};
@@ -21,7 +21,7 @@ use pd_phy::{Phy, TxError};
 
 use crate::exchange::{Answer, Exchange, Host, Notice};
 use crate::link::{Cable, CableTx, Discovery, Due, Fault, Frame, Packet, Phase, Receive};
-use crate::modes::ModeTarget;
+use crate::modes::{ModeEvent, ModeTarget};
 use crate::respond::Response;
 use crate::{
     CablePlug, CableSyncError, DiscoveryTarget as Target, MAX_PDOS, Query, Reply, Svids, timers,
@@ -202,7 +202,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
     pub async fn hard_reset(&mut self) -> Result<(), Fault<P::Error>> {
         self.link.hard_reset();
         *self.svid_page = 0;
-        self.end_modes(|_| true);
+        self.end_modes(&|_| true);
         if let Some(command) = self.queued.take() {
             self.failed(&command);
         }
@@ -422,6 +422,67 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
         }
     }
 
+    /// Send one message to a plug and collect its answer. None if there is none in
+    /// time, or if nobody acknowledged Discover Identity: there may be no plug.
+    pub(crate) async fn ask_plug(
+        &mut self,
+        plug: CablePlug,
+        tx: CableTx<'_>,
+        mut timeout: Duration,
+        mode: TxMode,
+    ) -> Result<Option<Packet>, Fault<P::Error>> {
+        match self.link.send_cable(plug, tx, mode).await {
+            Err(Fault::Timeout) => return Ok(None),
+            sent => sent?,
+        }
+        let vendor = matches!(tx, CableTx::Vdm(header, _) if !header.is_structured());
+        if vendor {
+            self.mode_event(ModeEvent::VendorMessageSent(ModeTarget::Cable(plug)));
+        }
+        if matches!(tx, CableTx::Vdm(header, _) if header.is_discover_identity()) {
+            let cable = self.link.cable.as_mut().ok_or(Fault::CableProtocol)?;
+            cable.kind = None;
+            cable.discovery.phase = Phase::Identity;
+        }
+        let mut number = 0;
+        loop {
+            let until = self.link.last_cable + timeout;
+            match self
+                .response_frame(until, Receive::Cable(plug, number))
+                .await
+            {
+                Ok(Frame::Cable(header, packet)) => {
+                    let cable = self.link.cable.as_mut().ok_or(Fault::CableProtocol)?;
+                    if !vendor && !cable.latch_revision(header) {
+                        return Err(Fault::CableProtocol);
+                    }
+                    return Ok(Some(packet));
+                }
+                Ok(Frame::CableMore(kind, next))
+                    if matches!(
+                        (tx, kind),
+                        (CableTx::Manufacturer, X::ManufacturerInfo) | (CableTx::Status, X::Status)
+                    ) =>
+                {
+                    number = next;
+                    timeout = timers::CHUNK;
+                }
+                Err(Fault::Timeout) if number == 0 => return Ok(None),
+                Ok(Frame::CableMore(..)) | Err(Fault::Timeout) => return Err(Fault::CableProtocol),
+                Ok(frame) => return Err(Fault::Intervening(self.link.keep(frame))),
+                Err(e) => return Err(e),
+            }
+            let kind = if let CableTx::Status = tx {
+                X::Status
+            } else {
+                X::ManufacturerInfo
+            };
+            self.link
+                .send_cable(plug, CableTx::ChunkRequest(kind, number), Normal)
+                .await?;
+        }
+    }
+
     /// Synchronize a plug after taking VCONN by swap or after a protocol error
     /// (§7.1.1). The inner error is final: what follows depends on the data
     /// role (§§9.2.26.2.3 and 9.2.26.2.4), but never an SOP Soft_Reset.
@@ -476,7 +537,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
         match self.link.phy.transmit_cable_reset().await {
             Ok(()) => {
                 self.link.cable = Some(Cable::attached());
-                self.end_modes(|m| m.target != ModeTarget::Partner);
+                self.end_modes(&|m| m.target != ModeTarget::Partner);
             }
             Err(TxError::HardReset) => return Err(Fault::HardReceived),
             Err(TxError::FastRoleSwap) => return Err(Fault::FastRoleSwap),
@@ -502,60 +563,18 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
             Query::CableStatus(_) => CableTx::Status,
             _ => CableTx::Vdm(cable.discovery.request(query), Objects::default()),
         };
-        match self.link.send_cable(plug, tx, mode).await {
-            // Nobody acknowledged Discover Identity: there may be no plug.
-            Err(Fault::Timeout) => return Ok(Answer::Timeout(None)),
-            result => result?,
-        }
-        if query == Query::CableIdentity {
-            let cable = self.link.cable.as_mut().ok_or(Fault::CableProtocol)?;
-            cable.kind = None;
-            cable.discovery.phase = Phase::Identity;
-        }
-        let mut timeout = if matches!(tx, CableTx::Vdm(..)) {
+        let timeout = if matches!(tx, CableTx::Vdm(..)) {
             timers::VDM_RESPONSE
         } else {
             timers::RESPONSE
         };
-        let mut number = 0;
-        let packet = loop {
-            match self
-                .response_frame(self.link.last_cable + timeout, Receive::Cable(plug, number))
-                .await
-            {
-                Ok(Frame::Cable(header, packet)) => {
-                    let cable = self.link.cable.as_mut().ok_or(Fault::CableProtocol)?;
-                    if !cable.latch_revision(header) {
-                        return Err(Fault::CableProtocol);
-                    }
-                    break packet;
-                }
-                Ok(Frame::CableMore(kind, next)) => {
-                    if !matches!(
-                        (tx, kind),
-                        (CableTx::Manufacturer, X::ManufacturerInfo) | (CableTx::Status, X::Status)
-                    ) {
-                        return Err(Fault::CableProtocol);
-                    }
-                    self.link
-                        .send_cable(plug, CableTx::ChunkRequest(kind, next), Normal)
-                        .await?;
-                    number = next;
-                    timeout = timers::CHUNK;
-                }
-                Err(Fault::Timeout) if number != 0 => return Err(Fault::CableProtocol),
-                Err(Fault::Timeout) => return Ok(Answer::Timeout(None)),
-                Ok(frame) => return Err(Fault::Intervening(self.link.keep(frame))),
-                Err(e) => return Err(e),
-            }
+        let Some(packet) = self.ask_plug(plug, tx, timeout, mode).await? else {
+            return Ok(Answer::Timeout(None));
         };
         let reply = match (tx, packet) {
             // Table 7.5 has no Reject response. Legacy structured
             // discovery uses VDM NAK rather than Not_Supported.
-            (_, Packet::Control(C::NotSupported))
-                if self.link.cable.as_ref().and_then(|c| c.revision)
-                    == Some(SpecRevision::Rev3) =>
-            {
+            (_, Packet::Control(C::NotSupported)) if self.link.rev3_plug() => {
                 return Ok(Answer::NotSupported);
             }
             (CableTx::Vdm(request, _), Packet::Data(D::VendorDefined))

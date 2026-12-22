@@ -417,15 +417,16 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
                 Block::Payload(kind) => self.host.payload(ModeTarget::Partner, kind),
             };
             let last = !self.link.chunked() || usize::from(number) + 1 >= chunk_count(data.len());
+            let message = self.link.encode_extended(kind, number, data);
             // Only the first chunk can lose the bus to a new AMS.
-            if number == 0 {
-                self.link.send_extended(kind, number, data, mode).await?;
-            } else {
-                (self.link)
-                    .send_extended(kind, number, data, TxMode::Normal)
-                    .await
-                    .map_err(Fault::during_ams)?;
-            }
+            let sent = if number == 0 { mode } else { TxMode::Normal };
+            self.link.send(message, sent).await.map_err(|fault| {
+                if number == 0 {
+                    fault
+                } else {
+                    fault.during_ams()
+                }
+            })?;
             if last {
                 return Ok(true);
             }

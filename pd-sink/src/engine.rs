@@ -1021,20 +1021,20 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
             Offer::Spr => false,
             Offer::Epr => true,
         };
-        if epr {
-            self.port
-                .link
-                .extended_control(Ec::EprGetSourceCap, StartAms)
-                .await?;
+        let link = &mut *self.port.link;
+        let message = if epr {
+            link.encode_extended_control(Ec::EprGetSourceCap)
         } else {
-            self.port.link.control(C::GetSourceCap, StartAms).await?;
-            // With a withdrawn or rejected PPS setting, this query is
-            // maintenance. Avoid a busy loop if the source never replies.
-            if matches!(offer, Offer::Fresh)
-                && !(self.active).is_some_and(|a| self.allows(&Command::Request(a)))
-            {
-                self.pps_due = self.port.link.last_sop + timers::PPS_REFRESH;
-            }
+            link.encode_control(C::GetSourceCap)
+        };
+        link.send(message, StartAms).await?;
+        // With a withdrawn or rejected PPS setting, this query is maintenance.
+        // Avoid a busy loop if the source never replies.
+        if !epr
+            && matches!(offer, Offer::Fresh)
+            && !(self.active).is_some_and(|a| self.allows(&Command::Request(a)))
+        {
+            self.pps_due = self.port.link.last_sop + timers::PPS_REFRESH;
         }
         let expected = if let Offer::Spr = offer {
             Receive::SprOffer(self.port.link.response_deadline())
@@ -1288,10 +1288,8 @@ impl<P: SinkPhy, Dpm: Policy, S: SourceHalf<Dpm>> Engine<'_, '_, P, Dpm, S> {
         if Instant::now() < self.port.link.last_sop + timers::KEEP_ALIVE {
             return Ok(State::Ready);
         }
-        self.port
-            .link
-            .extended_control(Ec::EprKeepAlive, StartAms)
-            .await?;
+        let message = self.port.link.encode_extended_control(Ec::EprKeepAlive);
+        self.port.link.send(message, StartAms).await?;
         let frame = self
             .port
             .required_frame(self.port.link.response_deadline(), Receive::Answer)

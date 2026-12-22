@@ -272,76 +272,60 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
 
     /// Ask the partner anything but a structured VDM.
     pub async fn ask(&mut self, query: Query, mode: TxMode) -> Result<Answer<Reply>, Fault> {
-        // Only the expected block may start a multi-chunk response.
-        let control = |kind, block| (kind, Some(block));
-        let (kind, block) = match query {
-            Query::SinkCapabilities => (C::GetSinkCap, None),
-            Query::SourceCapabilities => (C::GetSourceCap, None),
-            Query::SinkCapabilitiesExtended => {
-                control(C::GetSinkCapExtended, X::SinkCapabilitiesExtended)
-            }
-            Query::SourceCapabilitiesExtended => {
-                control(C::GetSourceCapExtended, X::SourceCapabilitiesExtended)
-            }
-            Query::SourceInfo => (C::GetSourceInfo, None),
-            Query::Revision => (C::GetRevision, None),
-            Query::Status => control(C::GetStatus, X::Status),
-            Query::PpsStatus => control(C::GetPpsStatus, X::PpsStatus),
-            Query::CountryCodes => control(C::GetCountryCodes, X::CountryCodes),
-            _ => return self.ask_with_data(query, mode).await,
-        };
-        self.link.control(kind, mode).await?;
-        self.reply(query, block).await
-    }
-
-    async fn ask_with_data(&mut self, query: Query, mode: TxMode) -> Result<Answer<Reply>, Fault> {
-        // Target 0 = port, reference reserved; target 1 = battery, indexed
-        // like Get_Battery_Cap (Table 6.65).
-        let block = match query {
-            Query::EprSinkCapabilities => {
-                self.link
-                    .extended_control(ExtendedControl::EprGetSinkCap, mode)
-                    .await?;
-                Some(X::EprSinkCapabilities)
-            }
-            Query::EprSourceCapabilities => {
-                self.link
-                    .extended_control(ExtendedControl::EprGetSourceCap, mode)
-                    .await?;
-                Some(X::EprSourceCapabilities)
-            }
-            Query::CountryInfo(code) => {
-                self.link
-                    .data(D::GetCountryInfo, &[code.request()], mode)
-                    .await?;
-                Some(X::CountryInfo)
-            }
-            Query::ManufacturerInfo => {
-                self.link
-                    .send_extended(X::GetManufacturerInfo, 0, &[0, 0], mode)
-                    .await?;
-                Some(X::ManufacturerInfo)
-            }
-            Query::BatteryManufacturerInfo(slot) => {
-                self.link
-                    .send_extended(X::GetManufacturerInfo, 0, &[1, slot.get()], mode)
-                    .await?;
-                Some(X::ManufacturerInfo)
-            }
-            Query::BatteryCapabilities(slot) => {
-                self.link
-                    .send_extended(X::GetBatteryCap, 0, &[slot.get()], mode)
-                    .await?;
-                Some(X::BatteryCapabilities)
-            }
-            Query::BatteryStatus(slot) => {
-                self.link
-                    .send_extended(X::GetBatteryStatus, 0, &[slot.get()], mode)
-                    .await?;
-                None
-            }
+        let link = &mut *self.link;
+        // Only the expected block may start a multi-chunk response. Target 0 =
+        // port, reference reserved; target 1 = battery, indexed like
+        // Get_Battery_Cap (Table 6.65).
+        let (message, block) = match query {
+            Query::SinkCapabilities => (link.encode_control(C::GetSinkCap), None),
+            Query::SourceCapabilities => (link.encode_control(C::GetSourceCap), None),
+            Query::SinkCapabilitiesExtended => (
+                link.encode_control(C::GetSinkCapExtended),
+                Some(X::SinkCapabilitiesExtended),
+            ),
+            Query::SourceCapabilitiesExtended => (
+                link.encode_control(C::GetSourceCapExtended),
+                Some(X::SourceCapabilitiesExtended),
+            ),
+            Query::SourceInfo => (link.encode_control(C::GetSourceInfo), None),
+            Query::Revision => (link.encode_control(C::GetRevision), None),
+            Query::Status => (link.encode_control(C::GetStatus), Some(X::Status)),
+            Query::PpsStatus => (link.encode_control(C::GetPpsStatus), Some(X::PpsStatus)),
+            Query::CountryCodes => (
+                link.encode_control(C::GetCountryCodes),
+                Some(X::CountryCodes),
+            ),
+            Query::EprSinkCapabilities => (
+                link.encode_extended_control(ExtendedControl::EprGetSinkCap),
+                Some(X::EprSinkCapabilities),
+            ),
+            Query::EprSourceCapabilities => (
+                link.encode_extended_control(ExtendedControl::EprGetSourceCap),
+                Some(X::EprSourceCapabilities),
+            ),
+            Query::CountryInfo(code) => (
+                link.encode_data(D::GetCountryInfo, &[code.request()]),
+                Some(X::CountryInfo),
+            ),
+            Query::ManufacturerInfo => (
+                link.encode_extended(X::GetManufacturerInfo, 0, &[0, 0]),
+                Some(X::ManufacturerInfo),
+            ),
+            Query::BatteryManufacturerInfo(slot) => (
+                link.encode_extended(X::GetManufacturerInfo, 0, &[1, slot.get()]),
+                Some(X::ManufacturerInfo),
+            ),
+            Query::BatteryCapabilities(slot) => (
+                link.encode_extended(X::GetBatteryCap, 0, &[slot.get()]),
+                Some(X::BatteryCapabilities),
+            ),
+            Query::BatteryStatus(slot) => (
+                link.encode_extended(X::GetBatteryStatus, 0, &[slot.get()]),
+                None,
+            ),
             _ => return Err(Fault::Protocol),
         };
+        self.link.send(message, mode).await?;
         self.reply(query, block).await
     }
 

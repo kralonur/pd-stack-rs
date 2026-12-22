@@ -94,25 +94,24 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
     }
 
     pub async fn answer_with(&mut self, response: Response) -> Result<(), Fault> {
-        let sent = match &response {
+        let link = &mut *self.link;
+        let message = match &response {
             Response::None => return Ok(()),
-            Response::Unsupported if self.link.too_late() => return Ok(()),
-            Response::Unsupported | Response::Control(_) => {
-                let kind = match (&response, self.link.revision()) {
-                    (Response::Control(kind), _) => *kind,
-                    (_, SpecRevision::Rev2) => C::Reject,
-                    (_, SpecRevision::Rev3) => C::NotSupported,
-                };
-                self.link.control(kind, Normal).await
+            Response::Unsupported if link.too_late() => return Ok(()),
+            Response::Unsupported if link.revision() == SpecRevision::Rev2 => {
+                Some(link.encode_control(C::Reject))
             }
-            Response::Data(_, words) | Response::Svids(words, _) | Response::Entered(words, _) => {
-                let kind = match response {
-                    Response::Data(kind, _) => kind,
-                    _ => D::VendorDefined,
-                };
-                self.link.data(kind, words.as_slice(), Normal).await
+            Response::Unsupported => Some(link.encode_control(C::NotSupported)),
+            Response::Control(kind) => Some(link.encode_control(*kind)),
+            Response::Data(kind, words) => Some(link.encode_data(*kind, words.as_slice())),
+            Response::Svids(words, _) | Response::Entered(words, _) => {
+                Some(link.encode_data(D::VendorDefined, words.as_slice()))
             }
-            Response::Extended(..) | Response::Status(_) => {
+            Response::Extended(..) | Response::Status(_) => None,
+        };
+        let sent = match message {
+            Some(message) => link.send(message, Normal).await,
+            None => {
                 let (kind, block) = match &response {
                     Response::Extended(kind, (block, len)) => (*kind, &block[..*len]),
                     Response::Status(status) => (X::Status, status.as_bytes()),

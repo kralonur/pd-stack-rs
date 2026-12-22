@@ -28,6 +28,9 @@ const PD2_PING: u8 = 0b00101;
 /// nMessageIDCount (Table 7.12), also the mask for the three-bit counter.
 const ID_MASK: u8 = 7;
 
+/// The length of a message in the transmit buffer.
+pub type Encoded = Result<usize, message::EncodeError>;
+
 /// Why an exchange has failed. This says nothing about the errors of the driver or
 /// of the power supply, on purpose: a type of theirs in here would make every
 /// step of the engines larger. They wait where the run ends, see [`Link::error`].
@@ -994,12 +997,9 @@ impl<'a, P: Phy> Link<'a, P> {
         self.send(Ok(HEADER_LEN), mode)
     }
 
-    async fn send(
-        &mut self,
-        encoded: Result<usize, message::EncodeError>,
-        mode: TxMode,
-    ) -> Result<(), Fault> {
-        let len = encoded?;
+    /// Send what was just encoded.
+    pub async fn send(&mut self, message: Encoded, mode: TxMode) -> Result<(), Fault> {
+        let len = message?;
         let mode = match self.revision() {
             SpecRevision::Rev2 => TxMode::Normal,
             SpecRevision::Rev3 => mode,
@@ -1123,8 +1123,8 @@ impl<'a, P: Phy> Link<'a, P> {
     }
 
     pub fn control(&mut self, kind: C, mode: TxMode) -> impl Future<Output = Result<(), Fault>> {
-        let header = self.header(MessageType::Control(kind));
-        self.send_header(header, mode)
+        let message = self.encode_control(kind);
+        self.send(message, mode)
     }
 
     pub fn data(
@@ -1132,38 +1132,41 @@ impl<'a, P: Phy> Link<'a, P> {
         kind: D,
         objects: &[u32],
         mode: TxMode,
-    ) -> impl Future<Output = Result<(), Fault>> {
-        let header = self.header(MessageType::Data(kind));
-        let encoded = message::encode_data(header, objects, &mut self.tx);
-        self.send(encoded, mode)
+    ) -> impl Future<Output = Result<(), Fault>> + use<'_, 'a, P> {
+        let message = self.encode_data(kind, objects);
+        self.send(message, mode)
     }
 
-    pub fn extended_control(
-        &mut self,
-        control: ExtendedControl,
-        mode: TxMode,
-    ) -> impl Future<Output = Result<(), Fault>> {
-        self.send_extended(X::ExtendedControl, 0, &control.to_bytes(), mode)
+    // Whoever has a choice of messages encodes one of them and then waits in one
+    // place for `send`: every `.await` costs code.
+
+    pub fn encode_control(&mut self, kind: C) -> Encoded {
+        let header = self.header(MessageType::Control(kind));
+        self.tx[..HEADER_LEN].copy_from_slice(&header.to_bytes());
+        Ok(HEADER_LEN)
+    }
+
+    pub fn encode_data(&mut self, kind: D, objects: &[u32]) -> Encoded {
+        let header = self.header(MessageType::Data(kind));
+        message::encode_data(header, objects, &mut self.tx)
+    }
+
+    pub fn encode_extended_control(&mut self, control: ExtendedControl) -> Encoded {
+        self.encode_extended(X::ExtendedControl, 0, &control.to_bytes())
     }
 
     pub fn chunked(&self) -> bool {
         self.unchunked != Some(true)
     }
 
-    pub fn send_extended<'l>(
-        &'l mut self,
-        kind: X,
-        number: u8,
-        block: &[u8],
-        mode: TxMode,
-    ) -> impl Future<Output = Result<(), Fault>> + use<'l, 'a, P> {
+    /// One chunk of `block`, or all of it.
+    pub fn encode_extended(&mut self, kind: X, number: u8, block: &[u8]) -> Encoded {
         let header = self.header(MessageType::Extended(kind));
-        let encoded = if self.chunked() {
+        if self.chunked() {
             message::encode_chunk(header, number, block, &mut self.tx)
         } else {
             message::encode_unchunked(header, block, &mut self.tx)
-        };
-        self.send(encoded, mode)
+        }
     }
 
     pub fn request_chunk(&mut self, kind: X, next: u8) -> impl Future<Output = Result<(), Fault>> {

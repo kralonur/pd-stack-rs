@@ -9,7 +9,7 @@ use pd_message::vdm::CableKind;
 use pd_phy::Phy;
 use pd_phy::TxMode::{self, Normal};
 
-use crate::exchange::{Answer, Exchange, Host, Notice};
+use crate::exchange::{Answer, Exchange, Host, Notice, Sent};
 use crate::link::{Cable, CableTx, Fault, Frame, Packet, Phase, Receive};
 use crate::respond::Response;
 use crate::{ModeTarget, timers, vconn_fault};
@@ -93,6 +93,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
         };
         let ModeTarget::Cable(plug) = target else {
             let sent = (self.link).data(D::EnterUsb, &[request.raw()], mode).await;
+            let sent = Sent::check(sent)?;
             let (answer, late) = match self.accepted(sent).await? {
                 Answer::Got(Packet::Control(C::Accept)) => (UsbAnswer::Accepted, None),
                 Answer::Got(Packet::Control(C::Wait)) => (UsbAnswer::Wait, None),
@@ -158,11 +159,11 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
     pub async fn reset_data(&mut self, mode: TxMode) -> Result<bool, Fault<P::Error>> {
         self.link.data_reset = true;
         let before = self.link.last_sop;
-        let done = match self.request(C::DataReset, mode).await {
-            Ok(Answer::Got(Packet::Control(C::Accept))) => {
-                self.perform_data_reset().await.map_err(failed)?;
-                Ok(true)
-            }
+        let answer = self.request(C::DataReset, mode).await;
+        if let Ok(Answer::Got(Packet::Control(C::Accept))) = answer {
+            return self.finish_data_reset().await;
+        }
+        let done = match answer {
             Ok(Answer::NotSupported) => Ok(false),
             Err(fault) if fault.unsent() => Err(fault),
             // The signal cut Data_Reset off, so there is none.
@@ -181,9 +182,13 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
         let partner_continues = self.link.is_dfp() && !self.link.vconn;
         self.link.data_reset = true;
         self.accept(partner_continues).await.map_err(failed)?;
+        self.finish_data_reset().await.map(drop)
+    }
+
+    async fn finish_data_reset(&mut self) -> Result<bool, Fault<P::Error>> {
         self.perform_data_reset().await.map_err(failed)?;
         self.link.data_reset = false;
-        Ok(())
+        Ok(true)
     }
 
     async fn perform_data_reset(&mut self) -> Result<(), Fault<P::Error>> {

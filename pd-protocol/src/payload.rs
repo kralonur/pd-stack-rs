@@ -202,12 +202,13 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
         let Some(plug) = self.link.answered() else {
             return Ok(true);
         };
-        let result = self.plug_answer(plug, frame).await;
-        if !matches!(result, Err(Fault::CableProtocol)) {
-            return result;
+        match self.plug_answer(plug, frame).await {
+            Err(Fault::CableProtocol) => {
+                self.link.distrust(plug);
+                Ok(true)
+            }
+            result => result,
         }
-        self.link.distrust(plug);
-        Ok(true)
     }
 
     async fn plug_answer(

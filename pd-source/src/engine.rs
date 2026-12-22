@@ -1513,7 +1513,7 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
 
     /// Serve a message that displaced something.
     async fn serve_kept(&mut self, kept: Kept) -> Outcome<P::Error, S::Error> {
-        self.incoming(self.port.link.kept(kept)).await
+        self.incoming(self.port.link.kept(&kept)).await
     }
 
     async fn incoming(&mut self, frame: Frame) -> Outcome<P::Error, S::Error> {

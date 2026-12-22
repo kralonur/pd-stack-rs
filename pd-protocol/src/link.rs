@@ -705,7 +705,7 @@ impl<'a, P: Phy> Link<'a, P> {
     }
 
     /// The frame that was put aside.
-    pub fn kept(&self, _: Kept) -> Frame {
+    pub fn kept(&self, _: &Kept) -> Frame {
         self.kept
     }
 
@@ -970,21 +970,24 @@ impl<'a, P: Phy> Link<'a, P> {
         }
         let id = self.tx_id;
         let mut repeats = 0;
-        self.last_sop = loop {
+        loop {
+            // Do not hold a result over an `.await`: every future that contains
+            // this one would need code to drop it.
             match transmit(self.phy, Sop::Sop, &self.tx[..len], mode, &mut self.tx_id).await {
-                Err(Fault::Discarded)
-                    if mode == TxMode::Normal
-                        && repeats <= MAX_RETRIES
-                        && self.displaced_by_repeat().await? =>
-                {
-                    // It is still the same message.
-                    self.tx_id = id;
-                    repeats += 1;
+                Err(Fault::Discarded) if mode == TxMode::Normal && repeats <= MAX_RETRIES => {}
+                Ok(at) => {
+                    self.last_sop = at;
+                    return Ok(());
                 }
-                result => break result?,
+                Err(fault) => return Err(fault),
             }
-        };
-        Ok(())
+            if !self.displaced_by_repeat().await? {
+                return Err(Fault::Discarded);
+            }
+            // It is still the same message.
+            self.tx_id = id;
+            repeats += 1;
+        }
     }
 
     pub async fn send_cable(

@@ -137,6 +137,27 @@ pub enum Answer<T> {
     Timeout(Option<Kept>),
 }
 
+/// How a request went out. Unlike the result itself, this can be kept over an
+/// `.await` for free: a [`Fault`] may need code that drops it.
+#[derive(Clone, Copy)]
+pub(crate) enum Sent {
+    Acknowledged,
+    /// These may have arrived nevertheless.
+    Discarded,
+    Unacknowledged,
+}
+
+impl Sent {
+    pub(crate) fn check<E>(sent: Result<(), Fault<E>>) -> Result<Self, Fault<E>> {
+        match sent {
+            Ok(()) => Ok(Self::Acknowledged),
+            Err(Fault::Discarded) => Ok(Self::Discarded),
+            Err(Fault::Unacknowledged) => Ok(Self::Unacknowledged),
+            Err(fault) => Err(fault),
+        }
+    }
+}
+
 /// A [`Link`] together with the policy that owns it, for as long as one engine
 /// serves the [`Connection`](crate::Connection).
 pub struct Exchange<'l, 'a, P, H: Host> {
@@ -275,20 +296,15 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
         kind: C,
         mode: TxMode,
     ) -> Result<Answer<Packet>, Fault<P::Error>> {
-        let sent = self.link.control(kind, mode).await;
+        let sent = Sent::check(self.link.control(kind, mode).await)?;
         self.accepted(sent).await
     }
 
     /// The same for a request that was just sent in another way.
-    pub(crate) async fn accepted(
-        &mut self,
-        sent: Result<(), Fault<P::Error>>,
-    ) -> Result<Answer<Packet>, Fault<P::Error>> {
-        let fault = match sent {
-            Ok(()) => return self.answer(Receive::Answer, None, true).await,
-            Err(fault @ (Fault::Discarded | Fault::Unacknowledged)) => fault,
-            Err(fault) => return Err(fault),
-        };
+    pub(crate) async fn accepted(&mut self, sent: Sent) -> Result<Answer<Packet>, Fault<P::Error>> {
+        if let Sent::Acknowledged = sent {
+            return self.answer(Receive::Answer, None, true).await;
+        }
         let until = Instant::now() + timers::EARLY_ANSWER;
         match self.wait_frame(until, Receive::Sop).await {
             Ok(Frame::Complete(packet @ Packet::Control(C::Accept | C::Wait))) => {
@@ -296,7 +312,10 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
             }
             Ok(Frame::Complete(Packet::Control(C::Reject))) => Ok(Answer::Rejected),
             Ok(frame) => Err(Fault::Displaced(self.link.keep(frame))),
-            Err(Fault::Timeout) => Err(fault),
+            Err(Fault::Timeout) => Err(match sent {
+                Sent::Discarded => Fault::Discarded,
+                _ => Fault::Unacknowledged,
+            }),
             Err(e) => Err(e),
         }
     }

@@ -9,10 +9,10 @@ use pd_message::vdm::CableKind;
 use pd_phy::Phy;
 use pd_phy::TxMode::{self, Normal};
 
-use crate::exchange::{Answer, Exchange, Host, Notice, Sent};
+use crate::exchange::{Answer, Exchange, Host, Notice};
 use crate::link::{Cable, CableTx, Fault, Frame, Packet, Phase, Receive};
 use crate::respond::Response;
-use crate::{ModeTarget, timers, vconn_fault};
+use crate::{ModeTarget, timers};
 
 /// The UFP's answer to Enter_USB.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,9 +53,9 @@ pub enum DataReset {
 /// Nothing but a Type-C Error Recovery repairs a Data Reset that went wrong. A
 /// Fast Role Swap is no way out either: the ports would keep their power, but
 /// neither USB nor, perhaps, VCONN.
-fn failed<E>(fault: Fault<E>) -> Fault<E> {
+fn failed(fault: Fault) -> Fault {
     match fault {
-        Fault::Phy(_) | Fault::DataRoleConflict | Fault::HardReceived | Fault::HardRequested => {
+        Fault::Fatal | Fault::DataRoleConflict | Fault::HardReceived | Fault::HardRequested => {
             fault
         }
         _ => Fault::DataResetFailed,
@@ -84,7 +84,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
         target: ModeTarget,
         request: EnterUsb,
         mode: TxMode,
-    ) -> Result<bool, Fault<P::Error>> {
+    ) -> Result<bool, Fault> {
         let refused = |answer| {
             matches!(
                 answer,
@@ -93,7 +93,6 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
         };
         let ModeTarget::Cable(plug) = target else {
             let sent = (self.link).data(D::EnterUsb, &[request.raw()], mode).await;
-            let sent = Sent::check(sent)?;
             let (answer, late) = match self.accepted(sent).await? {
                 Answer::Got(Packet::Control(C::Accept)) => (UsbAnswer::Accepted, None),
                 Answer::Got(Packet::Control(C::Wait)) => (UsbAnswer::Wait, None),
@@ -119,7 +118,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
     }
 
     /// PE_UEU_Enter_USB_Received
-    pub(crate) fn incoming_enter_usb(&mut self) -> Result<Response, Fault<P::Error>> {
+    pub(crate) fn incoming_enter_usb(&mut self) -> Result<Response, Fault> {
         let &[raw] = self.link.words() else {
             return Err(Fault::Protocol);
         };
@@ -142,7 +141,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
 
     /// PE_DDR_Send_Data_Reset and PE_UDR_Send_Data_Reset. False if the partner
     /// does not support it. Otherwise the DFP is the VCONN Source from now on.
-    pub async fn reset_data(&mut self, mode: TxMode) -> Result<bool, Fault<P::Error>> {
+    pub async fn reset_data(&mut self, mode: TxMode) -> Result<bool, Fault> {
         self.link.data_reset = true;
         let before = self.link.last_sop;
         let answer = self.request(C::DataReset, mode).await;
@@ -163,7 +162,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
 
     /// PE_DDR_Data_Reset_Received and PE_UDR_Data_Reset_Received, for a port
     /// that [can take part](Self::can_reset_data).
-    pub async fn incoming_data_reset(&mut self) -> Result<(), Fault<P::Error>> {
+    pub async fn incoming_data_reset(&mut self) -> Result<(), Fault> {
         // A UFP that is the VCONN Source sends PS_RDY next.
         let partner_continues = self.link.is_dfp() && !self.link.vconn;
         self.link.data_reset = true;
@@ -171,13 +170,13 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
         self.finish_data_reset().await.map(drop)
     }
 
-    async fn finish_data_reset(&mut self) -> Result<bool, Fault<P::Error>> {
+    async fn finish_data_reset(&mut self) -> Result<bool, Fault> {
         self.perform_data_reset().await.map_err(failed)?;
         self.link.data_reset = false;
         Ok(true)
     }
 
-    async fn perform_data_reset(&mut self) -> Result<(), Fault<P::Error>> {
+    async fn perform_data_reset(&mut self) -> Result<(), Fault> {
         let accepted = self.link.last_sop;
         self.end_modes(&|_| true);
         self.link.discovery.phase = Phase::Identity;
@@ -194,7 +193,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
         }
         if self.link.vconn {
             if self.link.cable.is_some() {
-                self.link.phy.set_vconn(false).await.map_err(vconn_fault)?;
+                self.link.set_vconn(false).await?;
                 self.link.cable = None;
             }
             if Instant::now() >= accepted + timers::VCONN_ZERO {
@@ -217,7 +216,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
     }
 
     /// The DFP's VCONN Power Cycle (§4.6). It resets the plugs.
-    async fn restart_cable(&mut self, accepted: Instant) -> Result<(), Fault<P::Error>> {
+    async fn restart_cable(&mut self, accepted: Instant) -> Result<(), Fault> {
         let vconn = self.link.vconn;
         let failed = self.link.unpowered().is_some();
         let off_at = if !vconn {
@@ -229,7 +228,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
                 _ => return Err(Fault::DataResetFailed),
             }
         } else if self.link.cable.is_some() {
-            self.link.phy.set_vconn(false).await.map_err(vconn_fault)?;
+            self.link.set_vconn(false).await?;
             let now = Instant::now();
             if now >= accepted + timers::VCONN_ZERO {
                 return Err(Fault::DataResetFailed);
@@ -246,7 +245,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
             .await?;
         // Known from here on, so that a Hard Reset turns it off again.
         self.link.cable = Some(Cable::attached());
-        self.link.phy.set_vconn(true).await.map_err(vconn_fault)?;
+        self.link.set_vconn(true).await?;
         self.link.cable = Some(Cable::attached());
         self.link.vconn = true;
         if !vconn || failed {
@@ -258,7 +257,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
     /// Nothing is due from the UFP. But §4.6 has it send PS_RDY after its own
     /// request even if it did not source VCONN, unlike Table 7.4 and Figure
     /// 9.22. That does no harm.
-    async fn data_reset_pause(&mut self, until: Instant) -> Result<(), Fault<P::Error>> {
+    async fn data_reset_pause(&mut self, until: Instant) -> Result<(), Fault> {
         loop {
             match self.wait_frame(until, Receive::Sop).await {
                 Err(Fault::Timeout) => return Ok(()),

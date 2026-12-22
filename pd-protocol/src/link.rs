@@ -19,7 +19,6 @@ use pd_message::{
 };
 use pd_phy::{Phy, Received, Roles, RxError, Sop, TxError, TxMode};
 
-use crate::discovery::vconn_fault;
 use crate::modes::Attentions;
 use crate::{CablePlug, PayloadKind, timers};
 
@@ -29,9 +28,13 @@ const PD2_PING: u8 = 0b00101;
 /// nMessageIDCount (Table 7.12), also the mask for the three-bit counter.
 const ID_MASK: u8 = 7;
 
+/// Why an exchange has failed. This says nothing about the errors of the driver or
+/// of the power supply, on purpose: a type of theirs in here would make every
+/// step of the engines larger. They wait where the run ends, see [`Link::error`].
 #[derive(Debug)]
-pub enum Fault<E> {
-    Phy(E),
+pub enum Fault {
+    /// An error of the hardware, which ends the run.
+    Fatal,
     DataRoleConflict,
     /// Requires Type-C Error Recovery (§9.2.6).
     DataResetFailed,
@@ -57,7 +60,7 @@ pub enum Fault<E> {
     FastRoleSwap,
 }
 
-impl<E> Fault<E> {
+impl Fault {
     /// Once an AMS is under way a discard is no longer lost arbitration, and
     /// a missing chunk is not an unanswered optional query (§9.1.2.1.2.6).
     pub fn during_ams(self) -> Self {
@@ -76,7 +79,7 @@ impl<E> Fault<E> {
     /// No local soft recovery during a supply transition or a failed soft reset.
     pub fn escalate(self) -> Self {
         match self {
-            Self::Phy(_)
+            Self::Fatal
             | Self::DataRoleConflict
             | Self::DataResetFailed
             | Self::HardReceived
@@ -94,7 +97,8 @@ async fn transmit<P: Phy>(
     frame: &[u8],
     mode: TxMode,
     id: &mut u8,
-) -> Result<Instant, Fault<P::Error>> {
+    error: &mut Option<P::Error>,
+) -> Result<Instant, Fault> {
     let start = Instant::now();
     let result = match phy.transmit(sop, frame, mode).await {
         // Only an unsent AMS start can be deferred. A PHY must never
@@ -107,7 +111,10 @@ async fn transmit<P: Phy>(
         }
         Ok(at) if (start..=Instant::now()).contains(&at) => Ok(at),
         Ok(_) | Err(TxError::InvalidFrame) => Err(Fault::HardRequired),
-        Err(TxError::Phy(e)) => Err(Fault::Phy(e)),
+        Err(TxError::Phy(e)) => {
+            *error = Some(e);
+            Err(Fault::Fatal)
+        }
         Err(TxError::HardReset) => Err(Fault::HardReceived),
         Err(TxError::FastRoleSwap) => Err(Fault::FastRoleSwap),
         Err(TxError::NoGoodCrc) => Err(Fault::Unacknowledged),
@@ -118,7 +125,7 @@ async fn transmit<P: Phy>(
     result
 }
 
-impl<E> From<message::EncodeError> for Fault<E> {
+impl From<message::EncodeError> for Fault {
     fn from(_: message::EncodeError) -> Self {
         Self::Protocol
     }
@@ -442,8 +449,10 @@ pub(crate) struct Interrupted {
     vconn: bool,
 }
 
-pub struct Link<'a, P> {
+pub struct Link<'a, P: Phy> {
     pub phy: &'a mut P,
+    /// What the driver has said to [`Fault::Fatal`].
+    pub error: Option<P::Error>,
     roles: Roles,
     /// This port is the VCONN Source, even if nothing needs VCONN.
     pub vconn: bool,
@@ -517,6 +526,7 @@ impl<'a, P: Phy> Link<'a, P> {
     pub fn new(phy: &'a mut P, roles: Roles) -> Self {
         Self {
             phy,
+            error: None,
             roles,
             vconn: roles.power == PowerRole::Source,
             cable: None,
@@ -550,6 +560,34 @@ impl<'a, P: Phy> Link<'a, P> {
             discovery: Discovery::new(),
             contract: Contract::Default,
             epr: false,
+        }
+    }
+
+    /// Keep an error of the driver for the end of the run.
+    pub fn check<T>(&mut self, result: Result<T, P::Error>) -> Result<T, Fault> {
+        result.map_err(|error| {
+            self.error = Some(error);
+            Fault::Fatal
+        })
+    }
+
+    fn check_rx<T>(&mut self, result: Result<T, RxError<P::Error>>) -> Result<T, Fault> {
+        match result {
+            Ok(received) => Ok(received),
+            Err(RxError::HardReset) => Err(Fault::HardReceived),
+            Err(RxError::FastRoleSwap) => Err(Fault::FastRoleSwap),
+            Err(RxError::Phy(e)) => self.check(Err(e)),
+        }
+    }
+
+    /// Switch VCONN, for an exchange that depends on it.
+    pub(crate) async fn set_vconn(&mut self, on: bool) -> Result<(), Fault> {
+        match self.phy.set_vconn(on).await {
+            Ok(()) => Ok(()),
+            Err(TxError::HardReset) => Err(Fault::HardReceived),
+            Err(TxError::FastRoleSwap) => Err(Fault::FastRoleSwap),
+            Err(TxError::Phy(e)) => self.check(Err(e)),
+            Err(_) => Err(Fault::HardRequired),
         }
     }
 
@@ -712,7 +750,7 @@ impl<'a, P: Phy> Link<'a, P> {
     /// What a message means that comes instead of the answer to a structured
     /// VDM. PD 2.0 lets the partner interrupt such an exchange (§6.4.4.2), but
     /// PD 3.x does not (Table 7.1).
-    pub(crate) fn unexpected(&mut self, frame: Frame) -> Fault<P::Error> {
+    pub(crate) fn unexpected(&mut self, frame: Frame) -> Fault {
         if self.revision() == SpecRevision::Rev2 || self.may_cross(&frame) {
             Fault::Intervening(self.keep(frame))
         } else {
@@ -804,7 +842,7 @@ impl<'a, P: Phy> Link<'a, P> {
     }
 
     /// The partner accepted a DR_Swap just before the signal. Returns the new role.
-    pub async fn end_data_swap(&mut self) -> Result<Option<DataRole>, Fault<P::Error>> {
+    pub async fn end_data_swap(&mut self) -> Result<Option<DataRole>, Fault> {
         if !core::mem::take(&mut self.interrupted.data_role) {
             return Ok(None);
         }
@@ -821,11 +859,11 @@ impl<'a, P: Phy> Link<'a, P> {
     /// A Fast Role Swap was faster than PS_RDY, or than the Hard Reset for a VCONN
     /// switch that failed, or it has interrupted an attempt to supply the cable. Switch
     /// VCONN off then. True if the partner has become the VCONN Source.
-    pub async fn end_vconn_swap(&mut self) -> Result<bool, Fault<P::Error>> {
+    pub async fn end_vconn_swap(&mut self) -> Result<bool, Fault> {
         if self.cable.is_none() || self.vconn && !self.interrupted.vconn {
             return Ok(false);
         }
-        self.phy.set_vconn(false).await.map_err(vconn_fault)?;
+        self.set_vconn(false).await?;
         self.cable = None;
         Ok(!self.vconn)
     }
@@ -849,7 +887,7 @@ impl<'a, P: Phy> Link<'a, P> {
     /// Discard everything the PHY reports, also Hard Resets, for a while. PD
     /// communication is off until a Hard Reset is complete (§9.1.2.4.1), and
     /// what crossed it must not start another one.
-    pub async fn discard_for(&mut self, duration: Duration) -> Result<(), Fault<P::Error>> {
+    pub async fn discard_for(&mut self, duration: Duration) -> Result<(), Fault> {
         self.held = None;
         let failed = async {
             loop {
@@ -859,7 +897,7 @@ impl<'a, P: Phy> Link<'a, P> {
             }
         };
         match with_timeout(duration, failed).await {
-            Ok(e) => Err(Fault::Phy(e)),
+            Ok(e) => self.check(Err(e)),
             Err(_) => Ok(()),
         }
     }
@@ -874,7 +912,7 @@ impl<'a, P: Phy> Link<'a, P> {
 
     /// Exchange DFP and UFP after Accept (§7.12.1). For USB this is a detach,
     /// so the partner has to be discovered again. MessageIDs carry on.
-    pub async fn swap_data_role(&mut self) -> Result<(), Fault<P::Error>> {
+    pub async fn swap_data_role(&mut self) -> Result<(), Fault> {
         self.set_data_role(self.other_data_role()).await
     }
 
@@ -887,7 +925,7 @@ impl<'a, P: Phy> Link<'a, P> {
 
     /// After a Hard Reset the port with Rp is the DFP and the other one the UFP
     /// (§7.1.3). Returns whether the role has changed.
-    pub async fn restore_data_role(&mut self) -> Result<bool, Fault<P::Error>> {
+    pub async fn restore_data_role(&mut self) -> Result<bool, Fault> {
         let default = match self.roles.power {
             PowerRole::Source => DataRole::Dfp,
             PowerRole::Sink => DataRole::Ufp,
@@ -899,10 +937,11 @@ impl<'a, P: Phy> Link<'a, P> {
         Ok(changed)
     }
 
-    async fn set_data_role(&mut self, data: DataRole) -> Result<(), Fault<P::Error>> {
+    async fn set_data_role(&mut self, data: DataRole) -> Result<(), Fault> {
         self.roles.data = data;
         self.discovery.phase = Phase::Identity;
-        self.phy.set_roles(self.roles).await.map_err(Fault::Phy)
+        let set = self.phy.set_roles(self.roles).await;
+        self.check(set)
     }
 
     pub fn revision(&self) -> SpecRevision {
@@ -941,7 +980,7 @@ impl<'a, P: Phy> Link<'a, P> {
     pub fn accept_soft_reset(
         &mut self,
         revision: SpecRevision,
-    ) -> impl Future<Output = Result<(), Fault<P::Error>>> {
+    ) -> impl Future<Output = Result<(), Fault>> {
         let header = self.header_at(MessageType::Control(C::Accept), revision);
         self.send_header(header, TxMode::Normal)
     }
@@ -950,7 +989,7 @@ impl<'a, P: Phy> Link<'a, P> {
         &mut self,
         header: Header,
         mode: TxMode,
-    ) -> impl Future<Output = Result<(), Fault<P::Error>>> {
+    ) -> impl Future<Output = Result<(), Fault>> {
         self.tx[..HEADER_LEN].copy_from_slice(&header.to_bytes());
         self.send(Ok(HEADER_LEN), mode)
     }
@@ -959,7 +998,7 @@ impl<'a, P: Phy> Link<'a, P> {
         &mut self,
         encoded: Result<usize, message::EncodeError>,
         mode: TxMode,
-    ) -> Result<(), Fault<P::Error>> {
+    ) -> Result<(), Fault> {
         let len = encoded?;
         let mode = match self.revision() {
             SpecRevision::Rev2 => TxMode::Normal,
@@ -970,24 +1009,23 @@ impl<'a, P: Phy> Link<'a, P> {
         }
         let id = self.tx_id;
         let mut repeats = 0;
-        loop {
-            // Do not hold a result over an `.await`: every future that contains
-            // this one would need code to drop it.
-            match transmit(self.phy, Sop::Sop, &self.tx[..len], mode, &mut self.tx_id).await {
-                Err(Fault::Discarded) if mode == TxMode::Normal && repeats <= MAX_RETRIES => {}
-                Ok(at) => {
-                    self.last_sop = at;
-                    return Ok(());
+        self.last_sop = loop {
+            let id_after = &mut self.tx_id;
+            let error = &mut self.error;
+            match transmit(self.phy, Sop::Sop, &self.tx[..len], mode, id_after, error).await {
+                Err(Fault::Discarded)
+                    if mode == TxMode::Normal
+                        && repeats <= MAX_RETRIES
+                        && self.displaced_by_repeat().await? =>
+                {
+                    // It is still the same message.
+                    self.tx_id = id;
+                    repeats += 1;
                 }
-                Err(fault) => return Err(fault),
+                result => break result?,
             }
-            if !self.displaced_by_repeat().await? {
-                return Err(Fault::Discarded);
-            }
-            // It is still the same message.
-            self.tx_id = id;
-            repeats += 1;
-        }
+        };
+        Ok(())
     }
 
     pub(crate) fn rev3_plug(&self) -> bool {
@@ -999,7 +1037,7 @@ impl<'a, P: Phy> Link<'a, P> {
         plug: CablePlug,
         tx: CableTx<'_>,
         mode: TxMode,
-    ) -> Result<(), Fault<P::Error>> {
+    ) -> Result<(), Fault> {
         self.limit_cable();
         let cable = self.cable.as_mut().ok_or(Fault::CableProtocol)?;
         // The next exchange gives up on an answer that is still due.
@@ -1052,7 +1090,16 @@ impl<'a, P: Phy> Link<'a, P> {
         }
         let start = Instant::now();
         let id = &mut cable.plug(plug).tx_id;
-        match transmit(self.phy, sop(plug), &self.tx[..len], mode, id).await {
+        match transmit(
+            self.phy,
+            sop(plug),
+            &self.tx[..len],
+            mode,
+            id,
+            &mut self.error,
+        )
+        .await
+        {
             // Only Discover Identity is exempt from cable Soft_Reset on
             // missing GoodCRC (§8.6.1.2.1).
             Err(Fault::Unacknowledged) if matches!(tx, CableTx::Vdm(v, _) if v.is_discover_identity()) =>
@@ -1075,11 +1122,7 @@ impl<'a, P: Phy> Link<'a, P> {
         }
     }
 
-    pub fn control(
-        &mut self,
-        kind: C,
-        mode: TxMode,
-    ) -> impl Future<Output = Result<(), Fault<P::Error>>> {
+    pub fn control(&mut self, kind: C, mode: TxMode) -> impl Future<Output = Result<(), Fault>> {
         let header = self.header(MessageType::Control(kind));
         self.send_header(header, mode)
     }
@@ -1089,7 +1132,7 @@ impl<'a, P: Phy> Link<'a, P> {
         kind: D,
         objects: &[u32],
         mode: TxMode,
-    ) -> impl Future<Output = Result<(), Fault<P::Error>>> {
+    ) -> impl Future<Output = Result<(), Fault>> {
         let header = self.header(MessageType::Data(kind));
         let encoded = message::encode_data(header, objects, &mut self.tx);
         self.send(encoded, mode)
@@ -1099,7 +1142,7 @@ impl<'a, P: Phy> Link<'a, P> {
         &mut self,
         control: ExtendedControl,
         mode: TxMode,
-    ) -> impl Future<Output = Result<(), Fault<P::Error>>> {
+    ) -> impl Future<Output = Result<(), Fault>> {
         self.send_extended(X::ExtendedControl, 0, &control.to_bytes(), mode)
     }
 
@@ -1113,7 +1156,7 @@ impl<'a, P: Phy> Link<'a, P> {
         number: u8,
         block: &[u8],
         mode: TxMode,
-    ) -> impl Future<Output = Result<(), Fault<P::Error>>> + use<'l, 'a, P> {
+    ) -> impl Future<Output = Result<(), Fault>> + use<'l, 'a, P> {
         let header = self.header(MessageType::Extended(kind));
         let encoded = if self.chunked() {
             message::encode_chunk(header, number, block, &mut self.tx)
@@ -1123,11 +1166,7 @@ impl<'a, P: Phy> Link<'a, P> {
         self.send(encoded, mode)
     }
 
-    pub fn request_chunk(
-        &mut self,
-        kind: X,
-        next: u8,
-    ) -> impl Future<Output = Result<(), Fault<P::Error>>> {
+    pub fn request_chunk(&mut self, kind: X, next: u8) -> impl Future<Output = Result<(), Fault>> {
         let header = self.header(MessageType::Extended(kind));
         let encoded = message::encode_chunk_request(header, next, &mut self.tx);
         self.send(encoded, TxMode::Normal)
@@ -1151,13 +1190,10 @@ impl<'a, P: Phy> Link<'a, P> {
     /// Only a new message voids a pending one (Figure 9.10), but a PHY cannot
     /// tell. If our GoodCRC was lost, the partner repeats its message just when
     /// the answer to it is due. Anything else is kept for the next read.
-    async fn displaced_by_repeat(&mut self) -> Result<bool, Fault<P::Error>> {
+    async fn displaced_by_repeat(&mut self) -> Result<bool, Fault> {
         let receive = self.phy.receive(&mut self.rx);
         let received = match with_timeout(timers::DISPLACED, receive).await {
-            Ok(Ok(received)) => received,
-            Ok(Err(RxError::HardReset)) => return Err(Fault::HardReceived),
-            Ok(Err(RxError::FastRoleSwap)) => return Err(Fault::FastRoleSwap),
-            Ok(Err(RxError::Phy(e))) => return Err(Fault::Phy(e)),
+            Ok(received) => self.check_rx(received)?,
             Err(_) => return Ok(false),
         };
         let header = Header::from_bytes([self.rx[0], self.rx[1]]);
@@ -1216,7 +1252,7 @@ impl<'a, P: Phy> Link<'a, P> {
     }
 
     /// The next frame between two exchanges, see [`Receive::Idle`]. Cancel-safe.
-    pub async fn idle_frame(&mut self) -> Result<Frame, Fault<P::Error>> {
+    pub async fn idle_frame(&mut self) -> Result<Frame, Fault> {
         loop {
             match self.frame(Receive::Idle).await {
                 Err(Fault::CableProtocol) => self.dismiss_answer(),
@@ -1227,7 +1263,7 @@ impl<'a, P: Phy> Link<'a, P> {
 
     /// Cancel-safe: only the PHY receive can suspend here. Never race sending a
     /// chunk request against a local policy command.
-    pub async fn frame(&mut self, expected: Receive) -> Result<Frame, Fault<P::Error>> {
+    pub async fn frame(&mut self, expected: Receive) -> Result<Frame, Fault> {
         self.answer_by = None;
         if matches!(expected, Receive::Idle)
             && let Some(crossed) = self.crossed.take()
@@ -1245,11 +1281,8 @@ impl<'a, P: Phy> Link<'a, P> {
             } else if let Some(received) = self.held.take() {
                 received
             } else {
-                self.phy.receive(&mut self.rx).await.map_err(|e| match e {
-                    RxError::HardReset => Fault::HardReceived,
-                    RxError::FastRoleSwap => Fault::FastRoleSwap,
-                    RxError::Phy(e) => Fault::Phy(e),
-                })?
+                let received = self.phy.receive(&mut self.rx).await;
+                self.check_rx(received)?
             };
             let buf = late.as_ref().map_or(&self.rx[..], |(_, frame)| frame);
             let header = (buf.get(..received.len))

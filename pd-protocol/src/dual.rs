@@ -43,7 +43,7 @@ pub enum Handover {
 
 /// Everything about a connection that a power role swap leaves alone: data
 /// roles, VCONN, active modes, revision and MessageIDs.
-pub struct Connection<'a, P> {
+pub struct Connection<'a, P: Phy> {
     pub link: Link<'a, P>,
     pub(crate) generation: u32,
     pub(crate) modes: ActiveModes,
@@ -83,15 +83,12 @@ impl<'l, 'a, P: Phy, H: Host> Exchange<'l, 'a, P, H> {
 
     /// Ask the partner to exchange power roles (§§9.2.20.3, 9.2.20.4). `Got`
     /// tells whether it accepted; if not, it asked to wait. Not in EPR Mode.
-    pub async fn swap_power(&mut self, mode: TxMode) -> Result<Answer<bool>, Fault<P::Error>> {
+    pub async fn swap_power(&mut self, mode: TxMode) -> Result<Answer<bool>, Fault> {
         self.swap(C::PrSwap, mode).await
     }
 
     /// Answer a PR_Swap. True if the swap begins.
-    pub async fn incoming_power_swap(
-        &mut self,
-        decision: SwapDecision,
-    ) -> Result<bool, Fault<P::Error>> {
+    pub async fn incoming_power_swap(&mut self, decision: SwapDecision) -> Result<bool, Fault> {
         let answer = match decision {
             SwapDecision::Accept => C::Accept,
             SwapDecision::Reject => C::Reject,
@@ -102,11 +99,7 @@ impl<'l, 'a, P: Phy, H: Host> Exchange<'l, 'a, P, H> {
     }
 
     /// Send a request that Accept, Reject or Wait answers.
-    pub(crate) async fn swap(
-        &mut self,
-        kind: C,
-        mode: TxMode,
-    ) -> Result<Answer<bool>, Fault<P::Error>> {
+    pub(crate) async fn swap(&mut self, kind: C, mode: TxMode) -> Result<Answer<bool>, Fault> {
         Ok(match self.request(kind, mode).await? {
             Answer::Got(Packet::Control(C::Accept)) => Answer::Got(true),
             Answer::Got(Packet::Control(C::Wait)) => Answer::Got(false),
@@ -120,8 +113,9 @@ impl<'l, 'a, P: Phy, H: Host> Exchange<'l, 'a, P, H> {
 
 impl<P: DualRolePhy> Link<'_, P> {
     /// Exchange Rp and Rd. Data role, VCONN and contract stay.
-    pub async fn swap_power_role(&mut self) -> Result<(), Fault<P::Error>> {
+    pub async fn swap_power_role(&mut self) -> Result<(), Fault> {
         let roles = self.other_power_role();
-        self.phy.set_power_role(roles).await.map_err(Fault::Phy)
+        let set = self.phy.set_power_role(roles).await;
+        self.check(set)
     }
 }

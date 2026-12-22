@@ -158,6 +158,7 @@ pub(crate) async fn serve<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>
         was_connected: start != Start::Attached,
         resets: 0,
         no_response: None,
+        fatal: None,
         task: Task::Advertise,
         within_ams: false,
     };
@@ -204,15 +205,15 @@ pub(crate) async fn serve<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>
                 }
                 Ok(State::Advertise) => match engine.send_capabilities().await {
                     Ok(()) => Ok(State::Offered),
-                    Err(fault) => Err(fault.into()),
+                    Err(fault) => Err(fault),
                 },
                 Ok(State::Offered) => engine.await_request().await,
                 Ok(State::Negotiate(packet)) => engine.negotiate(packet).await,
                 // The chunk and discovery exchanges pass intervening SOP traffic back.
-                Err(Stop::Fault(Fault::Intervening(kept))) => {
+                Err(Fault::Intervening(kept)) => {
                     // §9.2.5.1.1: without an Explicit Contract this is an error.
                     if engine.session.active.is_none() {
-                        result = Err(Fault::Protocol.into());
+                        result = Err(Fault::Protocol);
                         break;
                     }
                     engine.event(Event::Interrupted);
@@ -220,14 +221,14 @@ pub(crate) async fn serve<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>
                     ours = false;
                     Ok(State::Serve(kept))
                 }
-                Err(Stop::Fault(Fault::Displaced(kept))) if ours => {
+                Err(Fault::Displaced(kept)) if ours => {
                     engine.postpone();
                     engine.within_ams = false;
                     ours = false;
                     Ok(State::Serve(kept))
                 }
                 // An incoming frame displaced our first message; `receive` returns it.
-                Err(Stop::Fault(Fault::Discarded)) if ours => {
+                Err(Fault::Discarded) if ours => {
                     engine.postpone();
                     engine.within_ams = false;
                     ours = false;
@@ -245,25 +246,12 @@ pub(crate) async fn serve<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>
         }
         state = match result {
             Ok(next) => next,
-            Err(Stop::Fatal(error)) => return Err(error),
-            Err(Stop::Fault(fault)) => engine.recover(fault).await?,
+            Err(fault) => engine.recover(fault).await?,
         };
     }
 }
 
-/// Why an operation ended early.
-enum Stop<P, S> {
-    Fault(Fault<P>),
-    Fatal(Error<P, S>),
-}
-
-impl<P, S> From<Fault<P>> for Stop<P, S> {
-    fn from(fault: Fault<P>) -> Self {
-        Self::Fault(fault)
-    }
-}
-
-type Outcome<P, S> = Result<State, Stop<P, S>>;
+type Outcome = Result<State, Fault>;
 
 enum State {
     /// No contract: PE_SRC_Startup, _Send_Capabilities, _Discovery, _Disabled.
@@ -386,7 +374,7 @@ impl Session {
     }
 }
 
-struct Engine<'c, 'a, P, S, Dpm: Policy, N> {
+struct Engine<'c, 'a, P: SourcePhy, S: Supply, Dpm: Policy, N> {
     port: Exchange<'a, 'c, P, Local<'a, Dpm>>,
     supply: &'a mut S,
     sink: &'a mut N,
@@ -399,6 +387,8 @@ struct Engine<'c, 'a, P, S, Dpm: Policy, N> {
     /// HardResetCounter. Zeroed only by an acknowledged advertisement.
     resets: u8,
     no_response: Option<Instant>,
+    /// What [`Fault::Fatal`] stands for, unless it was the PHY.
+    fatal: Option<Error<P::Error, S::Error>>,
     /// What [`Engine::initiate`] is doing.
     task: Task,
     /// Serving the sink's own AMS, where nothing may come in between.
@@ -460,9 +450,10 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
         Ok(Some(State::Offering))
     }
 
-    async fn set_rp(&mut self, rp: Rp) -> Result<(), Fault<P::Error>> {
+    async fn set_rp(&mut self, rp: Rp) -> Result<(), Fault> {
         if self.session.rp != rp {
-            self.port.link.phy.set_rp(rp).await.map_err(Fault::Phy)?;
+            let set = self.port.link.phy.set_rp(rp).await;
+            self.port.link.check(set)?;
             self.session.rp = rp;
             self.session.rp_since = Instant::now();
         }
@@ -471,7 +462,7 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
 
     /// Take the bus for an AMS of our own, on any SOP* (§§5.2.2, 7.2). Rp has
     /// this meaning only in an Explicit Contract between PD 3.x ports.
-    async fn start_ams(&mut self) -> Result<(), Fault<P::Error>> {
+    async fn start_ams(&mut self) -> Result<(), Fault> {
         let mut until = Instant::now();
         if self.rev3() && self.session.active.is_some() {
             self.set_rp(Rp::SinkTxNg).await?;
@@ -481,19 +472,19 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
     }
 
     /// Wait for a moment without traffic from the partner.
-    async fn quiet_until(&mut self, until: Instant) -> Result<(), Fault<P::Error>> {
+    async fn quiet_until(&mut self, until: Instant) -> Result<(), Fault> {
         let waited = self.port.wait_frame(until, Receive::Sop).await;
         self.silence(waited)
     }
 
     /// The same between two exchanges, where a plug may answer as well.
-    async fn idle_until(&mut self, until: Instant) -> Result<(), Fault<P::Error>> {
+    async fn idle_until(&mut self, until: Instant) -> Result<(), Fault> {
         let waited = self.port.wait_idle(until).await;
         self.silence(waited)
     }
 
     /// The outcome of a wait in which nothing should happen.
-    fn silence(&mut self, waited: Result<Frame, Fault<P::Error>>) -> Result<(), Fault<P::Error>> {
+    fn silence(&mut self, waited: Result<Frame, Fault>) -> Result<(), Fault> {
         match waited {
             Err(Fault::Timeout) => Ok(()),
             Ok(frame) => Err(Fault::Intervening(self.port.link.keep(frame))),
@@ -504,7 +495,7 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
     // ---- Offering ----
 
     /// Offer until somebody acknowledges (§§9.2.3.1–9.2.3.3, 9.2.3.7).
-    async fn connect(&mut self) -> Outcome<P::Error, S::Error> {
+    async fn connect(&mut self) -> Outcome {
         // The plug's rating belongs in the first offer if it answers in time.
         let plug = self.session.searching && self.port.link.cable.is_some();
         let mut due = if plug && !self.session.recovering {
@@ -524,16 +515,17 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
                 Ok(Frame::Complete(Packet::Control(C::GetSourceCap))) => {
                     due = Instant::now().max(self.session.not_before);
                 }
-                Ok(_) => return Err(Fault::Protocol.into()),
-                Err(e) => return Err(e.into()),
+                Ok(_) => return Err(Fault::Protocol),
+                Err(e) => return Err(e),
             }
             let now = Instant::now();
             if self.no_response.is_some_and(|at| now >= at) {
                 if self.resets <= HARD_RESET_COUNT {
-                    return Err(Fault::HardRequired.into());
+                    return Err(Fault::HardRequired);
                 }
                 if self.was_connected {
-                    return Err(Stop::Fatal(Error::NoResponse));
+                    self.fatal = Some(Error::NoResponse);
+                    return Err(Fault::Fatal);
                 }
                 // It never spoke PD, so there is nothing to recover.
                 self.no_response = None;
@@ -578,13 +570,13 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
                 }
                 // The next `receive` returns what displaced the offer.
                 Err(Fault::Discarded) => due = now + timers::RESPONSE,
-                Err(e) => return Err(e.into()),
+                Err(e) => return Err(e),
             }
         }
     }
 
     /// PE_SRC_Wait_New_Capabilities (§9.2.3.13).
-    async fn wait_offer(&mut self) -> Outcome<P::Error, S::Error> {
+    async fn wait_offer(&mut self) -> Outcome {
         loop {
             let port = &mut self.port;
             let next = async {
@@ -597,7 +589,7 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
                 Either::First(frame) => {
                     return match frame? {
                         Frame::Complete(Packet::Control(C::GetSourceCap)) => Ok(State::Offering),
-                        _ => Err(Fault::Protocol.into()),
+                        _ => Err(Fault::Protocol),
                     };
                 }
                 Either::Second(Command::UpdateOffer) => return Ok(State::Offering),
@@ -642,7 +634,7 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
         )
     }
 
-    async fn send_capabilities(&mut self) -> Result<(), Fault<P::Error>> {
+    async fn send_capabilities(&mut self) -> Result<(), Fault> {
         self.session.advertise = true;
         if self.port.queued == Some(Command::UpdateOffer) {
             self.port.queued = None;
@@ -677,27 +669,27 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
         Ok(())
     }
 
-    async fn await_request(&mut self) -> Outcome<P::Error, S::Error> {
+    async fn await_request(&mut self) -> Outcome {
         let until = self.port.link.response_deadline();
         match self.port.required_frame(until, Receive::Answer).await? {
             Frame::Complete(packet) => Ok(State::Negotiate(packet)),
-            _ => Err(Fault::Protocol.into()),
+            _ => Err(Fault::Protocol),
         }
     }
 
     // ---- Negotiation ----
 
-    async fn negotiate(&mut self, packet: Packet) -> Outcome<P::Error, S::Error> {
+    async fn negotiate(&mut self, packet: Packet) -> Outcome {
         let (rdo, echo) = match (self.session.mode, packet) {
             (Mode::Spr, Packet::Data(D::Request)) => match *self.port.link.words() {
                 [rdo] => (Rdo(rdo), None),
-                _ => return Err(Fault::Protocol.into()),
+                _ => return Err(Fault::Protocol),
             },
             (Mode::Epr, Packet::Data(D::EprRequest)) => match *self.port.link.words() {
                 [rdo, pdo] => (Rdo(rdo), Some(pdo)),
-                _ => return Err(Fault::Protocol.into()),
+                _ => return Err(Fault::Protocol),
             },
-            _ => return Err(Fault::Protocol.into()),
+            _ => return Err(Fault::Protocol),
         };
         let offered = self.session.offered.ok_or(Fault::Protocol)?;
         self.latch_partner(rdo);
@@ -706,7 +698,7 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
                 Decision::Accept => return self.supply(request).await,
                 refusal => Some((request, refusal)),
             },
-            Err(Refusal::HardReset) => return Err(Fault::HardRequired.into()),
+            Err(Refusal::HardReset) => return Err(Fault::HardRequired),
             Err(Refusal::Reject) => None,
         };
         let kept = (self.session.active.as_ref()).is_some_and(|active| offered.honours(active));
@@ -723,11 +715,7 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
     }
 
     /// PE_SRC_Capability_Response (§9.2.3.8). `kept` if the contract still stands.
-    async fn refuse(
-        &mut self,
-        kept: bool,
-        request: Option<(Request, Decision)>,
-    ) -> Outcome<P::Error, S::Error> {
+    async fn refuse(&mut self, kept: bool, request: Option<(Request, Decision)>) -> Outcome {
         // Wait needs a contract to fall back on (§§7.9.2.2, 9.2.3.8).
         let decision = match request {
             Some((_, Decision::Wait)) if kept => Decision::Wait,
@@ -750,7 +738,7 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
             return Ok(State::Refused);
         }
         if !kept {
-            return Err(Fault::HardRequired.into());
+            return Err(Fault::HardRequired);
         }
         self.session.recovering = false;
         Ok(State::Ready)
@@ -758,7 +746,7 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
 
     /// PE_SRC_Transition_Supply (§9.2.3.5). Until PS_RDY is acknowledged every
     /// error, and any message at all, requires Hard Reset (Table 7.1, note 3).
-    async fn supply(&mut self, request: Request) -> Outcome<P::Error, S::Error> {
+    async fn supply(&mut self, request: Request) -> Outcome {
         let timing = request.transition(self.session.active.as_ref());
         self.port
             .link
@@ -778,13 +766,16 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
         .await
         {
             Either::First(result) => {
-                result.map_err(|e| Stop::Fatal(Error::Supply(e)))?;
+                if let Err(e) = result {
+                    self.fatal = Some(Error::Supply(e));
+                    return Err(Fault::Fatal);
+                }
             }
-            Either::Second(Ok(_)) => return Err(Fault::HardRequired.into()),
-            Either::Second(Err(e)) => return Err(e.escalate().into()),
+            Either::Second(Ok(_)) => return Err(Fault::HardRequired),
+            Either::Second(Err(e)) => return Err(e.escalate()),
         }
         if Instant::now() >= deadline {
-            return Err(Fault::HardRequired.into());
+            return Err(Fault::HardRequired);
         }
         self.port
             .link
@@ -871,7 +862,7 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
         self.port.link.vconn_after.max(self.port.link.ams_after)
     }
 
-    async fn ready(&mut self) -> Outcome<P::Error, S::Error> {
+    async fn ready(&mut self) -> Outcome {
         if self.rev3() {
             self.set_rp(Rp::SinkTxOk).await?;
         }
@@ -884,7 +875,7 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
             let until = self.watchdog().map_or(ams_after, |at| at.min(ams_after));
             let waited = self.idle_until(until).await;
             if waited.is_ok() && self.sink_is_silent() {
-                return Err(Fault::HardRequired.into());
+                return Err(Fault::HardRequired);
             }
             return self.serve_or(waited, State::Ready);
         }
@@ -923,7 +914,7 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
                     // Duplicate and ignored frames also count as traffic, but
                     // did not wake this loop.
                     if self.sink_is_silent() {
-                        return Err(Fault::HardRequired.into());
+                        return Err(Fault::HardRequired);
                     }
                     return Ok(State::Ready);
                 }
@@ -986,26 +977,22 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
         }
     }
 
-    fn start(&mut self, task: Task) -> Outcome<P::Error, S::Error> {
+    fn start(&mut self, task: Task) -> Outcome {
         self.task = task;
         Ok(State::Starting)
     }
 
     /// Go on with `next`, unless a message of the sink came first.
-    fn serve_or(
-        &mut self,
-        waited: Result<(), Fault<P::Error>>,
-        next: State,
-    ) -> Outcome<P::Error, S::Error> {
+    fn serve_or(&mut self, waited: Result<(), Fault>, next: State) -> Outcome {
         match waited {
             Ok(()) => Ok(next),
             Err(Fault::Intervening(kept)) => Ok(State::Serve(kept)),
-            Err(fault) => Err(fault.into()),
+            Err(fault) => Err(fault),
         }
     }
 
     /// Take the bus for [`Self::task`].
-    async fn prepare(&mut self) -> Outcome<P::Error, S::Error> {
+    async fn prepare(&mut self) -> Outcome {
         let mut ready = Ok(());
         if let Task::Command(Command::Query(Query::CableIdentity)) = self.task
             && let Some(at) = self.port.link.cable.as_ref().map(|c| c.ready_at)
@@ -1022,7 +1009,7 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
         self.serve_or(ready, State::Busy)
     }
 
-    async fn initiate(&mut self) -> Outcome<P::Error, S::Error> {
+    async fn initiate(&mut self) -> Outcome {
         match self.task {
             Task::Advertise => Ok(State::Advertise),
             Task::LeaveEpr => {
@@ -1032,12 +1019,12 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
             Task::SinkModes => self.ask_sink_modes().await,
             Task::Cable => match self.search_cable().await {
                 Ok(()) => Ok(State::Ready),
-                Err(e) => Err(e.into()),
+                Err(e) => Err(e),
             },
             // No message, but the sink has to wait: see `power_at`.
             Task::PowerCable => match self.power_cable().await {
                 Ok(_) => Ok(State::Ready),
-                Err(e) => Err(e.into()),
+                Err(e) => Err(e),
             },
             Task::Vconn => {
                 let swapped = self.swap_vconn().await;
@@ -1056,7 +1043,7 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
                 if !matches!(swapped, Ok(None)) {
                     self.hold_off();
                 }
-                swapped.map(|_| State::Ready).map_err(Stop::Fault)
+                swapped.map(|_| State::Ready)
             }
             Task::Command(Command::Query(query)) => self.query(query).await,
             Task::Command(Command::SendAlert(alert)) => self.send_alert(alert).await,
@@ -1071,7 +1058,7 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
                         Ok(State::Ready)
                     }
                     Ok(false) => self.swapped(Ok(Some(Event::NotSupported))),
-                    Err(fault) => Err(fault.into()),
+                    Err(fault) => Err(fault),
                 }
             }
             Task::Command(Command::SwapVconn) => {
@@ -1093,10 +1080,7 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
         }
     }
 
-    fn swapped(
-        &mut self,
-        refusal: Result<Option<Event>, Fault<P::Error>>,
-    ) -> Outcome<P::Error, S::Error> {
+    fn swapped(&mut self, refusal: Result<Option<Event>, Fault>) -> Outcome {
         if let Some(event) = refusal? {
             self.event(event);
             self.hold_off();
@@ -1129,7 +1113,7 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
 
     // ---- Questions ----
 
-    async fn query(&mut self, query: Query) -> Outcome<P::Error, S::Error> {
+    async fn query(&mut self, query: Query) -> Outcome {
         let answer = match query.target() {
             None => self.port.ask(query, Normal).await?,
             Some(DiscoveryTarget::Partner) => self.port.ask_partner(query, Normal).await?,
@@ -1144,7 +1128,7 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
         self.finish(answer)
     }
 
-    fn finish(&mut self, answer: Answer<Reply>) -> Outcome<P::Error, S::Error> {
+    fn finish(&mut self, answer: Answer<Reply>) -> Outcome {
         match answer {
             Answer::Got(reply) => {
                 if let Reply::SinkCapabilitiesExtended(caps) = reply {
@@ -1176,10 +1160,10 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
     /// Which optional supplies can this sink use? One that does not say may know
     /// PPS (§3.2.5.2), but not SPR AVS: sinks that know it have to say so
     /// (§3.2.4). Ask only once, whatever the outcome.
-    async fn ask_sink_modes(&mut self) -> Outcome<P::Error, S::Error> {
+    async fn ask_sink_modes(&mut self) -> Outcome {
         let result = self.port.ask(Query::SinkCapabilitiesExtended, Normal).await;
         if matches!(result, Err(Fault::Discarded)) {
-            return Err(Fault::Discarded.into());
+            return Err(Fault::Discarded);
         }
         self.session.sink_modes = Some(sink_modes::PPS_CHARGING);
         self.session.review = true;
@@ -1192,7 +1176,7 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
         Ok(State::Ready)
     }
 
-    async fn send_alert(&mut self, alert: SourceAlert) -> Outcome<P::Error, S::Error> {
+    async fn send_alert(&mut self, alert: SourceAlert) -> Outcome {
         let raw = alert.alert();
         self.port.link.data(D::Alert, &[raw.0], Normal).await?;
         self.event(Event::AlertSent(alert));
@@ -1228,7 +1212,7 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
         })
     }
 
-    async fn search_cable(&mut self) -> Result<(), Fault<P::Error>> {
+    async fn search_cable(&mut self) -> Result<(), Fault> {
         if let Some(at) = self.probe_at() {
             self.quiet_until(at).await?;
         }
@@ -1236,7 +1220,7 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
     }
 
     /// One Discover Identity attempt on SOP′. A plug's faults stay with it.
-    async fn discover_cable(&mut self, own_ams: bool) -> Result<(), Fault<P::Error>> {
+    async fn discover_cable(&mut self, own_ams: bool) -> Result<(), Fault> {
         let before = self.port.link.last_cable;
         match self.ask_cable(Query::CableIdentity, own_ams).await? {
             Some(Answer::Got(reply)) => self.event(Event::Reply(reply)),
@@ -1277,11 +1261,7 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
 
     /// Synchronize a plug before the first message to it. False if it had to be
     /// reset instead.
-    async fn prepare_plug(
-        &mut self,
-        plug: CablePlug,
-        own_ams: bool,
-    ) -> Result<bool, Fault<P::Error>> {
+    async fn prepare_plug(&mut self, plug: CablePlug, own_ams: bool) -> Result<bool, Fault> {
         if (self.port.link.cable.as_ref()).is_some_and(|c| c.synced(plug)) {
             return Ok(true);
         }
@@ -1296,7 +1276,7 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
     }
 
     /// What the partner or a plug is to do with the USB pins, and payloads.
-    async fn command_usb(&mut self, command: Command) -> Outcome<P::Error, S::Error> {
+    async fn command_usb(&mut self, command: Command) -> Outcome {
         let plug = match command {
             Command::Mode(mode) => mode.plug(),
             Command::EnterUsb(target, _) | Command::SendPayload(target, _) => target.plug(),
@@ -1310,12 +1290,12 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
                     return Ok(State::Ready);
                 }
                 // The command itself was not sent, so it can wait.
-                Err(Fault::Intervening(kept)) => return Err(Fault::Displaced(kept).into()),
+                Err(Fault::Intervening(kept)) => return Err(Fault::Displaced(kept)),
                 Err(fault) => {
                     if !fault.unsent() {
                         self.port.failed(&command);
                     }
-                    return Err(fault.into());
+                    return Err(fault);
                 }
             }
         }
@@ -1336,7 +1316,7 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
                     Ok(_) | Err(Fault::Discarded) => {}
                     // The failure is not reported again.
                     Err(Fault::Intervening(kept)) => return Ok(State::Serve(kept)),
-                    Err(e) => return Err(e.during_ams().into()),
+                    Err(e) => return Err(e.during_ams()),
                 }
             }
             (result, _) => {
@@ -1355,7 +1335,7 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
         &mut self,
         query: Query,
         own_ams: bool,
-    ) -> Result<Option<Answer<Reply>>, Fault<P::Error>> {
+    ) -> Result<Option<Answer<Reply>>, Fault> {
         let plug = query.plug();
         if !self.prepare_plug(plug, own_ams).await? {
             return Ok(None);
@@ -1389,7 +1369,7 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
     /// Reset a plug's message counters. If it does not cooperate, power-cycle
     /// it with Cable Reset, which needs an Explicit Contract (§§7.1.4,
     /// 9.2.26.2.3). The port partner is not involved.
-    async fn sync_cable(&mut self, plug: CablePlug) -> Result<bool, Fault<P::Error>> {
+    async fn sync_cable(&mut self, plug: CablePlug) -> Result<bool, Fault> {
         if self.port.sync_cable(plug, Normal).await?.is_ok() {
             return Ok(true);
         }
@@ -1402,7 +1382,7 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
 
     /// Exchange the VCONN Source role. Returns what the partner said if it
     /// refused.
-    async fn swap_vconn(&mut self) -> Result<Option<Event>, Fault<P::Error>> {
+    async fn swap_vconn(&mut self) -> Result<Option<Event>, Fault> {
         let before = self.port.link.vconn;
         let answer = self.port.swap_vconn(Normal).await;
         self.follow_vconn(before);
@@ -1419,7 +1399,7 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
     }
 
     /// Supply the cable after an earlier failure. False if it fails again.
-    async fn power_cable(&mut self) -> Result<bool, Fault<P::Error>> {
+    async fn power_cable(&mut self) -> Result<bool, Fault> {
         let link = &mut self.port.link;
         match link.phy.set_vconn(true).await {
             Ok(()) => {
@@ -1427,7 +1407,7 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
                 self.event(Event::VconnSource(true));
                 Ok(true)
             }
-            Err(TxError::Phy(e)) => Err(Fault::Phy(e)),
+            Err(TxError::Phy(e)) => link.check(Err(e)),
             Err(TxError::HardReset) => {
                 // VCONN may be on. The reset turns it off.
                 link.cable = Some(Cable::attached());
@@ -1446,7 +1426,7 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
 
     /// The present VCONN Source may not refuse (§7.13), and this port can take
     /// the role back unless that has failed before.
-    async fn incoming_vconn(&mut self) -> Result<Response, Fault<P::Error>> {
+    async fn incoming_vconn(&mut self) -> Result<Response, Fault> {
         if !P::VCONN_SWAP {
             return Ok(Response::Unsupported);
         }
@@ -1468,7 +1448,7 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
 
     // ---- EPR Mode ----
 
-    async fn send_epr_mode(&mut self, action: Action) -> Result<(), Fault<P::Error>> {
+    async fn send_epr_mode(&mut self, action: Action) -> Result<(), Fault> {
         self.port
             .link
             .data(D::EprMode, &[EprModeObject::new(action).0], Normal)
@@ -1477,7 +1457,7 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
 
     /// The sink asks for EPR Mode (§§7.30.1.2, 9.2.27.1). It is the sink's AMS
     /// up to and including the first EPR_Source_Capabilities.
-    async fn enter_epr(&mut self) -> Outcome<P::Error, S::Error> {
+    async fn enter_epr(&mut self) -> Outcome {
         let deadline = self.port.link.last_sop + timers::ENTER_EPR;
         let flags = self.session.active.map(|active| active.rdo().flags());
         let mut refusal = if !self.session.offered.is_some_and(|o| o.epr_capable()) {
@@ -1510,10 +1490,7 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
     }
 
     /// EPR needs a cable that was asked, not one that is assumed to do.
-    async fn qualify_cable(
-        &mut self,
-        deadline: Instant,
-    ) -> Result<Option<EnterFailure>, Fault<P::Error>> {
+    async fn qualify_cable(&mut self, deadline: Instant) -> Result<Option<EnterFailure>, Fault> {
         let mut asked = true;
         if !self.session.rated && self.port.link.can_discover() {
             asked = false;
@@ -1561,7 +1538,7 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
 
     // ---- The sink's requests ----
 
-    async fn incoming(&mut self, frame: Frame) -> Outcome<P::Error, S::Error> {
+    async fn incoming(&mut self, frame: Frame) -> Outcome {
         if frame.from_plug() {
             if !self.port.incoming_from_plug(frame).await? {
                 self.hold_off();
@@ -1602,7 +1579,7 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
                     return Ok(self.leave_epr());
                 }
                 Some(Action::Invalid(_)) => Response::None,
-                _ => return Err(Fault::Protocol.into()),
+                _ => return Err(Fault::Protocol),
             },
             Packet::Extended(X::ExtendedControl) => {
                 let block = self.port.link.block();
@@ -1661,7 +1638,7 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
                 Response::None
             }
             Packet::Control(C::DataResetComplete) if self.port.can_reset_data() => {
-                return Err(Fault::Protocol.into());
+                return Err(Fault::Protocol);
             }
             Packet::Control(C::PrSwap) if self.session.mode == Mode::Epr => {
                 Response::Control(C::Reject)
@@ -1675,7 +1652,7 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
             }
             // This port has signaled nothing (§9.2.20.5.2).
             Packet::Control(C::FrSwap) if rev3 && self.sink.fast_swap() => {
-                return Err(Fault::HardRequired.into());
+                return Err(Fault::HardRequired);
             }
             Packet::Data(D::Alert) => {
                 let alert = Alert(self.port.link.words()[0]);
@@ -1700,11 +1677,11 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
             }
             // Answers to questions nobody asked (Table 7.1).
             Packet::Control(C::Accept | C::Wait | C::Reject | C::PsRdy)
-            | Packet::Data(D::SinkCapabilities) => return Err(Fault::Protocol.into()),
+            | Packet::Data(D::SinkCapabilities) => return Err(Fault::Protocol),
             Packet::Data(D::SourceCapabilities) | Packet::Extended(X::EprSourceCapabilities)
                 if N::DUAL_ROLE =>
             {
-                return Err(Fault::Protocol.into());
+                return Err(Fault::Protocol);
             }
             Packet::Data(D::SourceInfo | D::Revision | D::BatteryStatus)
             | Packet::Extended(
@@ -1717,14 +1694,14 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
                 | X::ManufacturerInfo
                 | X::CountryCodes
                 | X::CountryInfo,
-            ) if rev3 => return Err(Fault::Protocol.into()),
+            ) if rev3 => return Err(Fault::Protocol),
             _ => Response::Unsupported,
         };
         self.port.answer_with(response).await?;
         Ok(State::Ready)
     }
 
-    fn give_source_info(&mut self) -> Result<Response, Fault<P::Error>> {
+    fn give_source_info(&mut self) -> Result<Response, Fault> {
         let offered = self.session.offered.ok_or(Fault::Protocol)?;
         self.refresh_offer();
         let info = (self.config).source_info(&self.offer, self.session.limit, &offered);
@@ -1735,10 +1712,13 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
 
     // ---- Recovery ----
 
-    async fn recover(
-        &mut self,
-        mut fault: Fault<P::Error>,
-    ) -> Result<State, Error<P::Error, S::Error>> {
+    /// What [`Fault::Fatal`] stands for. It never comes without an error.
+    fn fatal(&mut self) -> Error<P::Error, S::Error> {
+        let error = self.port.link.error.take().map(Error::Phy);
+        (self.fatal.take().or(error)).unwrap_or(Error::HardResetFailed)
+    }
+
+    async fn recover(&mut self, mut fault: Fault) -> Result<State, Error<P::Error, S::Error>> {
         // Soft_Reset is welcome in any state, but nothing else is (§10.4.2).
         if self.port.link.in_fast_swap() && matches!(fault, Fault::Protocol | Fault::Discarded) {
             return Ok(State::Leaving(Handover::Failed));
@@ -1770,7 +1750,7 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
             Fault::FastRoleSwap if N::DUAL_ROLE => {
                 return Ok(State::Leaving(self.port.fast_swap()));
             }
-            Fault::Phy(e) => return Err(Error::Phy(e)),
+            Fault::Fatal => return Err(self.fatal()),
             Fault::DataRoleConflict => return Err(Error::DataRoleConflict),
             Fault::DataResetFailed => return Err(Error::DataResetFailed),
             Fault::HardReceived => {}
@@ -1815,8 +1795,8 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
             Mode::Spr => timers::RECOVER_SPR,
             Mode::Epr => timers::RECOVER_EPR,
         };
-        if let Err(Fault::Phy(e)) = self.port.hard_reset().await {
-            return Err(Error::Phy(e));
+        if let Err(Fault::Fatal) = self.port.hard_reset().await {
+            return Err(self.fatal());
         }
         self.session = Session::new(&self.config);
         Timer::at(signaled + timers::PS_HARD_RESET).await;
@@ -1832,7 +1812,7 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
             .map_err(|_| Error::SupplyTimeout)?
             .map_err(Error::Supply)?;
         match self.port.link.discard_for(recovery).await {
-            Err(Fault::Phy(e)) => Err(Error::Phy(e)),
+            Err(Fault::Fatal) => Err(self.fatal()),
             _ => Ok(()),
         }
     }
@@ -1840,16 +1820,15 @@ impl<P: SourcePhy, S: Supply, Dpm: Policy, N: SinkHalf<Dpm>> Engine<'_, '_, P, S
 
 /// A failure inside the sink's own AMS is a protocol error, not lost
 /// arbitration, and foreign traffic is not a new AMS (Table 7.1).
-fn within_ams<P, S>(result: Outcome<P, S>) -> Outcome<P, S> {
-    result.map_err(|stop| match stop {
-        Stop::Fault(Fault::Intervening(_)) => Fault::Protocol.into(),
-        Stop::Fault(fault) => fault.during_ams().into(),
-        fatal => fatal,
+fn within_ams(result: Outcome) -> Outcome {
+    result.map_err(|fault| match fault {
+        Fault::Intervening(_) => Fault::Protocol,
+        fault => fault.during_ams(),
     })
 }
 
 /// What the partner said to a request for a swap, if it refused.
-fn refusal<E>(answer: Answer<bool>) -> Result<Option<Event>, Fault<E>> {
+fn refusal(answer: Answer<bool>) -> Result<Option<Event>, Fault> {
     Ok(Some(match answer {
         Answer::Got(true) => return Ok(None),
         Answer::Got(false) => Event::Wait,

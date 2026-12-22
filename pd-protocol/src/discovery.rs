@@ -30,7 +30,7 @@ use crate::{
 impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
     /// Hand VCONN over after Accept, sent or received. `enable` when this port
     /// is not the present VCONN Source.
-    async fn handoff(&mut self, enable: bool) -> Result<(), Fault<P::Error>> {
+    async fn handoff(&mut self, enable: bool) -> Result<(), Fault> {
         if !enable {
             let ready = self
                 .control_response(self.link.last_sop + timers::VCONN_TIMEOUT)
@@ -70,7 +70,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
 
     /// Become the VCONN Source. If that fails or takes too long, only a Hard Reset
     /// helps, so remember it.
-    async fn take_vconn(&mut self, deadline: Instant) -> Result<(), Fault<P::Error>> {
+    async fn take_vconn(&mut self, deadline: Instant) -> Result<(), Fault> {
         let mut result = Err(Fault::HardRequired);
         if Instant::now() < deadline {
             result = self.switch_vconn(true).await;
@@ -88,21 +88,21 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
         result
     }
 
-    async fn switch_vconn(&mut self, enable: bool) -> Result<(), Fault<P::Error>> {
+    async fn switch_vconn(&mut self, enable: bool) -> Result<(), Fault> {
         // If this fails, VCONN may be on, but does not count: see
         // `Link::end_vconn_swap`.
         self.link.vconn = false;
         if enable {
             self.link.cable = Some(Cable::powered());
         }
-        self.link.phy.set_vconn(enable).await.map_err(vconn_fault)?;
+        self.link.set_vconn(enable).await?;
         self.link.vconn = enable;
         self.link.cable = enable.then(Cable::powered);
         Ok(())
     }
 
     /// Accept a VCONN_Swap and carry it out.
-    pub async fn incoming_vconn_swap(&mut self) -> Result<(), Fault<P::Error>> {
+    pub async fn incoming_vconn_swap(&mut self) -> Result<(), Fault> {
         let relinquish = self.link.vconn;
         let accepted = self.accept(relinquish).await;
         if matches!(accepted, Err(Fault::FastRoleSwap)) {
@@ -126,7 +126,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
     /// Send Accept. If the partner makes the next move, that may displace a
     /// repeat after a lost GoodCRC, and proves that the Accept got through.
     /// Otherwise a new Soft Reset would leave the roles unclear.
-    pub(crate) async fn accept(&mut self, partner_continues: bool) -> Result<(), Fault<P::Error>> {
+    pub(crate) async fn accept(&mut self, partner_continues: bool) -> Result<(), Fault> {
         match self.link.control(C::Accept, Normal).await {
             Err(Fault::Discarded) if partner_continues => Ok(()),
             result => result,
@@ -135,7 +135,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
 
     /// Ask the partner to exchange data roles (§§9.2.20.1, 9.2.20.2). `Got`
     /// tells whether it accepted; if not, it asked to wait.
-    pub async fn swap_data(&mut self, mode: TxMode) -> Result<Answer<bool>, Fault<P::Error>> {
+    pub async fn swap_data(&mut self, mode: TxMode) -> Result<Answer<bool>, Fault> {
         let answer = self.swap(C::DrSwap, mode).await;
         if matches!(answer, Err(Fault::FastRoleSwap)) {
             self.link.interrupted.due = Some(Due::DataRole);
@@ -148,7 +148,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
     }
 
     /// Ask the partner to exchange the VCONN Source role (§9.2.21).
-    pub async fn swap_vconn(&mut self, mode: TxMode) -> Result<Answer<bool>, Fault<P::Error>> {
+    pub async fn swap_vconn(&mut self, mode: TxMode) -> Result<Answer<bool>, Fault> {
         let answer = self.swap(C::VconnSwap, mode).await;
         if matches!(answer, Err(Fault::FastRoleSwap)) {
             self.link.interrupted.due = Some(Due::VconnSwap);
@@ -169,7 +169,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
     }
 
     /// Every port answers DR_Swap, even one with a fixed role (§7.12.1).
-    pub async fn incoming_data_swap(&mut self) -> Result<Response, Fault<P::Error>> {
+    pub async fn incoming_data_swap(&mut self) -> Result<Response, Fault> {
         let wanted = if self.link.is_dfp() {
             DataRole::Ufp
         } else {
@@ -191,7 +191,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
         Ok(Response::None)
     }
 
-    async fn change_data_role(&mut self) -> Result<(), Fault<P::Error>> {
+    async fn change_data_role(&mut self) -> Result<(), Fault> {
         self.link.swap_data_role().await?;
         self.host.notify(Notice::DataRole(self.link.data_role()));
         Ok(())
@@ -199,7 +199,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
 
     /// What a Hard Reset does to the protocol state: a new start as DFP with Rp
     /// or UFP with Rd, without modes or a waiting command (§§7.1.3, 8.7.3).
-    pub async fn hard_reset(&mut self) -> Result<(), Fault<P::Error>> {
+    pub async fn hard_reset(&mut self) -> Result<(), Fault> {
         self.link.hard_reset();
         *self.svid_page = 0;
         self.end_modes(&|_| true);
@@ -271,11 +271,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
     }
 
     /// Ask the partner anything but a structured VDM.
-    pub async fn ask(
-        &mut self,
-        query: Query,
-        mode: TxMode,
-    ) -> Result<Answer<Reply>, Fault<P::Error>> {
+    pub async fn ask(&mut self, query: Query, mode: TxMode) -> Result<Answer<Reply>, Fault> {
         // Only the expected block may start a multi-chunk response.
         let control = |kind, block| (kind, Some(block));
         let (kind, block) = match query {
@@ -298,11 +294,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
         self.reply(query, block).await
     }
 
-    async fn ask_with_data(
-        &mut self,
-        query: Query,
-        mode: TxMode,
-    ) -> Result<Answer<Reply>, Fault<P::Error>> {
+    async fn ask_with_data(&mut self, query: Query, mode: TxMode) -> Result<Answer<Reply>, Fault> {
         // Target 0 = port, reference reserved; target 1 = battery, indexed
         // like Get_Battery_Cap (Table 6.65).
         let block = match query {
@@ -353,11 +345,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
         self.reply(query, block).await
     }
 
-    async fn reply(
-        &mut self,
-        query: Query,
-        block: Option<X>,
-    ) -> Result<Answer<Reply>, Fault<P::Error>> {
+    async fn reply(&mut self, query: Query, block: Option<X>) -> Result<Answer<Reply>, Fault> {
         let may_reject = match query {
             // PD 2.0 §6.3.4 uses Reject where PD 3.x has Not_Supported.
             Query::SinkCapabilities | Query::SourceCapabilities => {
@@ -384,7 +372,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
         &mut self,
         query: Query,
         mode: TxMode,
-    ) -> Result<Answer<Reply>, Fault<P::Error>> {
+    ) -> Result<Answer<Reply>, Fault> {
         let request = self.link.discovery.request(query);
         self.link.data(D::VendorDefined, &[request.0], mode).await?;
         if request.is_discover_identity() {
@@ -430,7 +418,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
         tx: CableTx<'_>,
         mut timeout: Duration,
         mode: TxMode,
-    ) -> Result<Option<Packet>, Fault<P::Error>> {
+    ) -> Result<Option<Packet>, Fault> {
         match self.link.send_cable(plug, tx, mode).await {
             Err(Fault::Timeout) => return Ok(None),
             sent => sent?,
@@ -490,7 +478,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
         &mut self,
         plug: CablePlug,
         mode: TxMode,
-    ) -> Result<Result<(), CableSyncError>, Fault<P::Error>> {
+    ) -> Result<Result<(), CableSyncError>, Fault> {
         let failed = |this: &mut Self, error| {
             this.host.notify(Notice::CableSyncFailed(plug, error));
             Ok(Err(error))
@@ -529,7 +517,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
 
     /// Power-cycle the plugs' protocol state after a failed Soft_Reset. Only
     /// for a DFP (§9.2.26.2.3); a UFP needs a Hard Reset (§9.2.26.2.4).
-    pub async fn reset_cable(&mut self) -> Result<(), Fault<P::Error>> {
+    pub async fn reset_cable(&mut self) -> Result<(), Fault> {
         if !self.link.is_dfp() {
             self.link.plug_failed = true;
             return Err(Fault::HardRequired);
@@ -541,7 +529,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
             }
             Err(TxError::HardReset) => return Err(Fault::HardReceived),
             Err(TxError::FastRoleSwap) => return Err(Fault::FastRoleSwap),
-            Err(TxError::Phy(e)) => return Err(Fault::Phy(e)),
+            Err(TxError::Phy(e)) => return self.link.check(Err(e)),
             // Not available: the plug stays out of step until VCONN cycles.
             Err(_) => {}
         }
@@ -549,11 +537,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
     }
 
     /// Query a synchronized plug on SOP′ or SOP″.
-    pub async fn ask_cable(
-        &mut self,
-        query: Query,
-        mode: TxMode,
-    ) -> Result<Answer<Reply>, Fault<P::Error>> {
+    pub async fn ask_cable(&mut self, query: Query, mode: TxMode) -> Result<Answer<Reply>, Fault> {
         let plug = query.plug();
         self.link.limit_cable();
         let cable = self.link.cable.as_mut().ok_or(Fault::CableProtocol)?;
@@ -609,16 +593,6 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
             _ => return Err(Fault::CableProtocol),
         };
         Ok(Answer::Got(reply))
-    }
-}
-
-/// How a failed VCONN switch affects the port.
-pub fn vconn_fault<E>(error: TxError<E>) -> Fault<E> {
-    match error {
-        TxError::HardReset => Fault::HardReceived,
-        TxError::FastRoleSwap => Fault::FastRoleSwap,
-        TxError::Phy(e) => Fault::Phy(e),
-        _ => Fault::HardRequired,
     }
 }
 

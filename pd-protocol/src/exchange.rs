@@ -137,30 +137,9 @@ pub enum Answer<T> {
     Timeout(Option<Kept>),
 }
 
-/// How a request went out. Unlike the result itself, this can be kept over an
-/// `.await` for free: a [`Fault`] may need code that drops it.
-#[derive(Clone, Copy)]
-pub(crate) enum Sent {
-    Acknowledged,
-    /// These may have arrived nevertheless.
-    Discarded,
-    Unacknowledged,
-}
-
-impl Sent {
-    pub(crate) fn check<E>(sent: Result<(), Fault<E>>) -> Result<Self, Fault<E>> {
-        match sent {
-            Ok(()) => Ok(Self::Acknowledged),
-            Err(Fault::Discarded) => Ok(Self::Discarded),
-            Err(Fault::Unacknowledged) => Ok(Self::Unacknowledged),
-            Err(fault) => Err(fault),
-        }
-    }
-}
-
 /// A [`Link`] together with the policy that owns it, for as long as one engine
 /// serves the [`Connection`](crate::Connection).
-pub struct Exchange<'l, 'a, P, H: Host> {
+pub struct Exchange<'l, 'a, P: Phy, H: Host> {
     pub link: &'l mut Link<'a, P>,
     pub host: H,
     /// One command that arrived during a wait, for revalidation when idle.
@@ -176,7 +155,7 @@ pub struct Exchange<'l, 'a, P, H: Host> {
 impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
     /// Hard Reset preempts any wait (§9.2.4.8), and so does Fast Role Swap once
     /// there is an Explicit Contract (§9.2.20.6.1).
-    pub fn preempt(&self, command: H::Command) -> Result<(), Fault<P::Error>> {
+    pub fn preempt(&self, command: H::Command) -> Result<(), Fault> {
         match self.host.urgent(&command) {
             Some(Urgent::HardReset) => Err(Fault::HardRequested),
             Some(Urgent::FastRoleSwap) if self.link.contract != Contract::Default => {
@@ -209,7 +188,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
     }
 
     /// Keep one command for later.
-    fn enqueue(&mut self, command: H::Command) -> Result<(), Fault<P::Error>> {
+    fn enqueue(&mut self, command: H::Command) -> Result<(), Fault> {
         self.preempt(command)?;
         if self.queued.is_some() || self.host.urgent(&command).is_some() {
             self.host.notify(Notice::InvalidCommand);
@@ -222,11 +201,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
     /// Poll reset requests even if SinkTxNG persists or another AMS owns the
     /// link (§9.2.4.8). Retain one normal command for revalidation in Ready.
     /// Only race cancel-safe reception, never an in-flight transmission.
-    pub async fn wait_frame(
-        &mut self,
-        until: Instant,
-        expected: Receive,
-    ) -> Result<Frame, Fault<P::Error>> {
+    pub async fn wait_frame(&mut self, until: Instant, expected: Receive) -> Result<Frame, Fault> {
         // Embassy timers yield once even if overdue. Keep this timer alive
         // across commands so a busy policy cannot indefinitely defer expiry.
         let mut timeout = core::pin::pin!(async {
@@ -279,7 +254,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
     }
 
     /// The same between two exchanges, see [`Receive::Idle`].
-    pub async fn wait_idle(&mut self, until: Instant) -> Result<Frame, Fault<P::Error>> {
+    pub async fn wait_idle(&mut self, until: Instant) -> Result<Frame, Fault> {
         loop {
             match self.wait_frame(until, Receive::Idle).await {
                 Err(Fault::CableProtocol) => self.link.dismiss_answer(),
@@ -291,20 +266,21 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
     /// Send a request that Accept, Reject or Wait answers. Such an answer proves
     /// that the request has arrived, even if its GoodCRC was lost: the partner
     /// has begun to act on it.
-    pub async fn request(
-        &mut self,
-        kind: C,
-        mode: TxMode,
-    ) -> Result<Answer<Packet>, Fault<P::Error>> {
-        let sent = Sent::check(self.link.control(kind, mode).await)?;
+    pub async fn request(&mut self, kind: C, mode: TxMode) -> Result<Answer<Packet>, Fault> {
+        let sent = self.link.control(kind, mode).await;
         self.accepted(sent).await
     }
 
     /// The same for a request that was just sent in another way.
-    pub(crate) async fn accepted(&mut self, sent: Sent) -> Result<Answer<Packet>, Fault<P::Error>> {
-        if let Sent::Acknowledged = sent {
-            return self.answer(Receive::Answer, None, true).await;
-        }
+    pub(crate) async fn accepted(
+        &mut self,
+        sent: Result<(), Fault>,
+    ) -> Result<Answer<Packet>, Fault> {
+        let fault = match sent {
+            Ok(()) => return self.answer(Receive::Answer, None, true).await,
+            Err(fault @ (Fault::Discarded | Fault::Unacknowledged)) => fault,
+            Err(fault) => return Err(fault),
+        };
         let until = Instant::now() + timers::EARLY_ANSWER;
         match self.wait_frame(until, Receive::Sop).await {
             Ok(Frame::Complete(packet @ Packet::Control(C::Accept | C::Wait))) => {
@@ -312,10 +288,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
             }
             Ok(Frame::Complete(Packet::Control(C::Reject))) => Ok(Answer::Rejected),
             Ok(frame) => Err(Fault::Displaced(self.link.keep(frame))),
-            Err(Fault::Timeout) => Err(match sent {
-                Sent::Discarded => Fault::Discarded,
-                _ => Fault::Unacknowledged,
-            }),
+            Err(Fault::Timeout) => Err(fault),
             Err(e) => Err(e),
         }
     }
@@ -326,7 +299,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
         &mut self,
         until: Instant,
         expected: Receive,
-    ) -> Result<Frame, Fault<P::Error>> {
+    ) -> Result<Frame, Fault> {
         let frame = self.wait_frame(until, expected).await?;
         let at = match frame {
             ref frame if frame.from_plug() => self.link.last_cable,
@@ -349,7 +322,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
         &mut self,
         until: Instant,
         expected: Receive,
-    ) -> Result<Frame, Fault<P::Error>> {
+    ) -> Result<Frame, Fault> {
         match self.response_frame(until, expected).await {
             Err(Fault::Timeout) => Err(Fault::HardRequired),
             Err(Fault::SoftReceived(_) | Fault::Protocol | Fault::Intervening(_))
@@ -362,7 +335,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
     }
 
     /// An unrelated chunk exchange cannot extend a power transition (§9.2.4.6).
-    pub async fn control_response(&mut self, until: Instant) -> Result<C, Fault<P::Error>> {
+    pub async fn control_response(&mut self, until: Instant) -> Result<C, Fault> {
         match self.required_frame(until, Receive::Sop).await? {
             Frame::Complete(Packet::Control(c)) => Ok(c),
             _ => Err(Fault::Protocol),
@@ -371,7 +344,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
 
     /// A response that never needs more than one chunk, such as each step of
     /// EPR entry (§7.30.1). Expiry is left to the caller.
-    pub async fn packet_response(&mut self, until: Instant) -> Result<Packet, Fault<P::Error>> {
+    pub async fn packet_response(&mut self, until: Instant) -> Result<Packet, Fault> {
         match self.response_frame(until, Receive::Answer).await? {
             Frame::Complete(packet) => Ok(packet),
             _ => Err(Fault::Protocol),
@@ -385,7 +358,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
         expected: Receive,
         block: Option<X>,
         may_reject: bool,
-    ) -> Result<Answer<Packet>, Fault<P::Error>> {
+    ) -> Result<Answer<Packet>, Fault> {
         let deadline = self.link.response_deadline();
         match self.wait_frame(deadline, expected).await {
             Ok(frame) if self.link.last_sop >= deadline => Ok(Answer::Timeout(
@@ -406,7 +379,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
         }
     }
 
-    pub async fn extended(&mut self, kind: X, block: &[u8]) -> Result<(), Fault<P::Error>> {
+    pub async fn extended(&mut self, kind: X, block: &[u8]) -> Result<(), Fault> {
         let block = Block::Bytes(block);
         self.send_block(kind, block, TxMode::Normal).await.map(drop)
     }
@@ -418,7 +391,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
         kind: X,
         block: Block<'_>,
         mode: TxMode,
-    ) -> Result<bool, Fault<P::Error>> {
+    ) -> Result<bool, Fault> {
         let mut number = 0;
         loop {
             if number != 0 {
@@ -466,7 +439,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
         &mut self,
         mut frame: Frame,
         wait_cap: Option<Instant>,
-    ) -> Result<Packet, Fault<P::Error>> {
+    ) -> Result<Packet, Fault> {
         while let Frame::More(kind, next) = frame {
             if wait_cap.is_some_and(|until| Instant::now() >= until) {
                 return Err(Fault::HardRequired);
@@ -491,10 +464,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
     }
 
     /// Answer a received Soft_Reset, or send one and require Accept.
-    pub async fn soft_reset(
-        &mut self,
-        received: Option<SpecRevision>,
-    ) -> Result<(), Fault<P::Error>> {
+    pub async fn soft_reset(&mut self, received: Option<SpecRevision>) -> Result<(), Fault> {
         let id = self.link.next_id();
         self.link.reset_ids();
         if let Some(revision) = received {
@@ -535,7 +505,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
     }
 
     /// Only at vSafe5V (§6.4.3). `mode` is BIST Data Object B31…28.
-    pub async fn bist(&mut self, mode: u32) -> Result<(), Fault<P::Error>> {
+    pub async fn bist(&mut self, mode: u32) -> Result<(), Fault> {
         /// BIST Test Mode field (Table 6.23).
         const CARRIER: u32 = 0b0101;
         const TEST_DATA: u32 = 0b1000;
@@ -543,7 +513,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
             CARRIER => match self.link.phy.transmit_bist_carrier().await {
                 Ok(()) | Err(TxError::HardReset) => Err(Fault::HardReceived),
                 Err(TxError::FastRoleSwap) => Err(Fault::FastRoleSwap),
-                Err(TxError::Phy(e)) => Err(Fault::Phy(e)),
+                Err(TxError::Phy(e)) => self.link.check(Err(e)),
                 Err(_) => Ok(()),
             },
             TEST_DATA => {
@@ -556,7 +526,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
                         Either::First(Err(RxError::FastRoleSwap)) => {
                             return Err(Fault::FastRoleSwap);
                         }
-                        Either::First(Err(RxError::Phy(e))) => return Err(Fault::Phy(e)),
+                        Either::First(Err(RxError::Phy(e))) => return self.link.check(Err(e)),
                         Either::Second(command) => {
                             self.preempt(command)?;
                             self.host.notify(Notice::InvalidCommand);

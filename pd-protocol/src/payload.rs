@@ -100,7 +100,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
         target: ModeTarget,
         kind: PayloadKind,
         mode: TxMode,
-    ) -> Result<bool, Fault<P::Error>> {
+    ) -> Result<bool, Fault> {
         let sent = match target {
             ModeTarget::Partner => {
                 let block = Block::Payload(kind);
@@ -123,7 +123,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
         plug: CablePlug,
         kind: PayloadKind,
         mode: TxMode,
-    ) -> Result<bool, Fault<P::Error>> {
+    ) -> Result<bool, Fault> {
         let target = ModeTarget::Cable(plug);
         let message = kind.message_type();
         let mut number = 0;
@@ -158,10 +158,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
     }
 
     /// The partner's payload is complete.
-    pub(crate) async fn incoming_payload(
-        &mut self,
-        kind: PayloadKind,
-    ) -> Result<Response, Fault<P::Error>> {
+    pub(crate) async fn incoming_payload(&mut self, kind: PayloadKind) -> Result<Response, Fault> {
         let partner = ModeTarget::Partner;
         let answer = (self.host).payload_received(partner, kind, self.link.block());
         match (answer, kind.reply()) {
@@ -198,7 +195,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
     /// Something from the plug that still owes an answer, see
     /// [`Link::idle_frame`](crate::Link::idle_frame). If it makes no sense, the
     /// plug is reset before the next exchange with it. False after Not_Supported.
-    pub async fn incoming_from_plug(&mut self, frame: Frame) -> Result<bool, Fault<P::Error>> {
+    pub async fn incoming_from_plug(&mut self, frame: Frame) -> Result<bool, Fault> {
         let Some(plug) = self.link.answered() else {
             return Ok(true);
         };
@@ -211,11 +208,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
         }
     }
 
-    async fn plug_answer(
-        &mut self,
-        plug: CablePlug,
-        mut frame: Frame,
-    ) -> Result<bool, Fault<P::Error>> {
+    async fn plug_answer(&mut self, plug: CablePlug, mut frame: Frame) -> Result<bool, Fault> {
         while let Frame::CableMore(kind, next) = frame {
             if PayloadKind::from_type(kind).is_none() {
                 return Err(Fault::CableProtocol);

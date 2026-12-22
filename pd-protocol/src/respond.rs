@@ -54,7 +54,7 @@ impl Response {
 impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
     /// Answer a request that does not depend on the power role. Returns the
     /// packet if it is not one of those.
-    pub async fn respond(&mut self, packet: Packet) -> Result<Option<Packet>, Fault<P::Error>> {
+    pub async fn respond(&mut self, packet: Packet) -> Result<Option<Packet>, Fault> {
         let rev3 = self.link.revision() == SpecRevision::Rev3;
         let response = match packet {
             // New data and extended types are not PD 2.0 AMSs (§6.7.1).
@@ -93,7 +93,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
         Ok(None)
     }
 
-    pub async fn answer_with(&mut self, response: Response) -> Result<(), Fault<P::Error>> {
+    pub async fn answer_with(&mut self, response: Response) -> Result<(), Fault> {
         let sent = match &response {
             Response::None => return Ok(()),
             Response::Unsupported if self.link.too_late() => return Ok(()),
@@ -167,7 +167,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
     /// skip it. Do not start another AMS during the response window, or
     /// swallow a different incoming request (§9.2.8). Returns false if the
     /// partner does not support Alert.
-    pub async fn alerted(&mut self, alert: Alert) -> Result<bool, Fault<P::Error>> {
+    pub async fn alerted(&mut self, alert: Alert) -> Result<bool, Fault> {
         let deadline = self.link.response_deadline();
         let response = match self.wait_frame(deadline, Receive::Sop).await {
             Ok(Frame::Complete(Packet::Control(C::NotSupported)))
@@ -194,7 +194,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
             .map_or(Response::Unsupported, Response::Status)
     }
 
-    fn give_battery(&self, kind: X) -> Result<Response, Fault<P::Error>> {
+    fn give_battery(&self, kind: X) -> Result<Response, Fault> {
         // Ignore appended fields (§6.5), never substitute slot zero for a missing reference.
         let index = *self.link.block().first().ok_or(Fault::Protocol)?;
         let battery = self.host.battery(index);
@@ -210,7 +210,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
         })
     }
 
-    fn give_manufacturer(&self) -> Result<Response, Fault<P::Error>> {
+    fn give_manufacturer(&self) -> Result<Response, Fault> {
         // Table 6.65: target zero ignores the reference; target one uses a battery slot.
         let info = match self.link.block() {
             [0, _, ..] => Some(self.host.manufacturer()),
@@ -249,7 +249,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
         }
     }
 
-    async fn incoming_vdm(&mut self) -> Result<Response, Fault<P::Error>> {
+    async fn incoming_vdm(&mut self) -> Result<Response, Fault> {
         let objects = self.link.words;
         let words = objects.as_slice();
         let header = VdmHeader(words[0]);

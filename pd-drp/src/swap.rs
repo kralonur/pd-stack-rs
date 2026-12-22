@@ -23,13 +23,14 @@ enum Stop<P, S> {
         received: bool,
     },
     Fatal(Error<P, S>),
+    Phy,
 }
 
-impl<P, S> From<Fault<P>> for Stop<P, S> {
-    fn from(fault: Fault<P>) -> Self {
+impl<P, S> From<Fault> for Stop<P, S> {
+    fn from(fault: Fault) -> Self {
         match fault {
             Fault::HardReceived => Self::HardReset { received: true },
-            Fault::Phy(e) => Self::Fatal(Error::Phy(e)),
+            Fault::Fatal => Self::Phy,
             _ => Self::Fatal(Error::SwapFailed),
         }
     }
@@ -75,10 +76,11 @@ pub(crate) async fn perform<P: DualRolePhy, S: Supply, Dpm: Policy>(
         }
         Err(Stop::HardReset { received }) => Ok(Start::HardReset { received }),
         Err(Stop::Fatal(error)) => Err(error),
+        Err(Stop::Phy) => Err((bus.link.error.take()).map_or(Error::SwapFailed, Error::Phy)),
     }
 }
 
-struct Bus<'s, 'c, P, Dpm> {
+struct Bus<'s, 'c, P: DualRolePhy, Dpm> {
     link: &'s mut Link<'c, P>,
     policy: &'s mut Dpm,
     /// Commands of this role are still served.
@@ -87,7 +89,7 @@ struct Bus<'s, 'c, P, Dpm> {
 
 impl<P: DualRolePhy, Dpm: Policy> Bus<'_, '_, P, Dpm> {
     /// The next frame, unless `until` or a local Hard Reset comes first.
-    async fn frame(&mut self, until: Instant) -> Result<Frame, Fault<P::Error>> {
+    async fn frame(&mut self, until: Instant) -> Result<Frame, Fault> {
         let timeout = async {
             if Instant::now() < until {
                 Timer::at(until).await;
@@ -261,10 +263,11 @@ impl<P: DualRolePhy, Dpm: Policy> Bus<'_, '_, P, Dpm> {
             result
         });
         let messages = async {
-            let phy = &mut *self.link.phy;
-            let signaled = phy.signal_fast_role_swap().await.map_err(Fault::Phy)?;
+            let signaled = self.link.phy.signal_fast_role_swap().await;
+            let signaled = self.link.check(signaled)?;
             // The new source may insist on permission to send.
-            phy.set_rp(Rp::SinkTxOk).await.map_err(Fault::Phy)?;
+            let set = self.link.phy.set_rp(Rp::SinkTxOk).await;
+            self.link.check(set)?;
             self.link.signaled(signaled);
             self.expect(C::FrSwap, signaled + timers::FAST_RESPONSE)
                 .await?;

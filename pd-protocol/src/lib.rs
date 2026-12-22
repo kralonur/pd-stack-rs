@@ -17,7 +17,7 @@ mod respond;
 pub mod timers;
 mod usb;
 
-pub use discovery::{epr_pdos, vconn_fault};
+pub use discovery::epr_pdos;
 pub use dual::{Connection, Handover, Start, SwapDecision};
 pub use exchange::{Answer, Exchange, Host, Notice, Promise, Urgent};
 pub use link::{

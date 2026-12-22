@@ -409,11 +409,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
     /// Start the AMS of a command that passed [`Self::can_command_mode`]. A plug
     /// has to be synchronized first. False after Not_Supported: then no
     /// repetition for tAMSRepeat (§7.4.5).
-    pub async fn command_mode(
-        &mut self,
-        command: ModeCommand,
-        tx: TxMode,
-    ) -> Result<bool, Fault<P::Error>> {
+    pub async fn command_mode(&mut self, command: ModeCommand, tx: TxMode) -> Result<bool, Fault> {
         self.link.limit_cable();
         match command {
             ModeCommand::Enter(entry) => self.enter_mode(entry, tx).await,
@@ -471,7 +467,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
     }
 
     /// PE_DFP_VDM_Mode_Entry_Request (§9.2.24.1).
-    async fn enter_mode(&mut self, entry: ModeEntry, tx: TxMode) -> Result<bool, Fault<P::Error>> {
+    async fn enter_mode(&mut self, entry: ModeEntry, tx: TxMode) -> Result<bool, Fault> {
         let mode = entry.mode();
         let request = self.request_header(mode, Command::EnterMode);
         let vdos = entry.vdo.as_slice();
@@ -510,7 +506,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
         svid: u16,
         position: u8,
         tx: TxMode,
-    ) -> Result<bool, Fault<P::Error>> {
+    ) -> Result<bool, Fault> {
         let mode = AltMode {
             target,
             svid,
@@ -535,11 +531,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
         }
     }
 
-    async fn svid_command(
-        &mut self,
-        command: SvidCommand,
-        tx: TxMode,
-    ) -> Result<bool, Fault<P::Error>> {
+    async fn svid_command(&mut self, command: SvidCommand, tx: TxMode) -> Result<bool, Fault> {
         let SvidCommand { mode, number, vdos } = command;
         let request = self.request_header(mode, Command::SvidSpecific(number));
         let answer = self
@@ -574,7 +566,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
         target: ModeTarget,
         message: VendorMessage,
         tx: TxMode,
-    ) -> Result<(), Fault<P::Error>> {
+    ) -> Result<(), Fault> {
         let plug = match target {
             ModeTarget::Partner => {
                 let words = message.0.as_slice();
@@ -608,7 +600,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
         vdos: &[u32],
         timeout: Duration,
         tx: TxMode,
-    ) -> Result<Result<VdmAnswer, ModeError>, Fault<P::Error>> {
+    ) -> Result<Result<VdmAnswer, ModeError>, Fault> {
         let ModeTarget::Cable(plug) = target else {
             let mut words = [0; MAX_VDOS + 1];
             words[0] = request.0;
@@ -721,7 +713,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
         request: VdmHeader,
         vdos: &[u32],
         version: SvdmVersion,
-    ) -> Result<Response, Fault<P::Error>> {
+    ) -> Result<Response, Fault> {
         // PD 2.0 Table 6-41: a DFP is never the responder.
         let responder = self.link.revision() != SpecRevision::Rev2 || !self.link.is_dfp();
         let offered = (self.host.modes().iter())
@@ -783,7 +775,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
         request: VdmHeader,
         vdo: Option<&u32>,
         version: SvdmVersion,
-    ) -> Result<Response, Fault<P::Error>> {
+    ) -> Result<Response, Fault> {
         let mode = AltMode {
             target: ModeTarget::Partner,
             svid: request.svid(),
@@ -817,7 +809,7 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
 
     /// PE_UFP_VDM_Mode_Exit (§9.2.25.2): never BUSY, and NAK only for a mode
     /// that is not active.
-    async fn incoming_exit(&mut self, request: VdmHeader) -> Result<VdmAnswer, Fault<P::Error>> {
+    async fn incoming_exit(&mut self, request: VdmHeader) -> Result<VdmAnswer, Fault> {
         let (svid, position) = (request.svid(), request.object_position());
         let affected = |m: AltMode| {
             m.target == ModeTarget::Partner
@@ -857,7 +849,7 @@ async fn within<P: Phy, T>(
     link: &mut Link<'_, P>,
     until: Instant,
     work: impl Future<Output = T>,
-) -> Result<Option<T>, Fault<P::Error>> {
+) -> Result<Option<T>, Fault> {
     let left = until.saturating_duration_since(Instant::now());
     match select(with_timeout(left, work), link.frame(Receive::Sop)).await {
         Either::First(done) => Ok(done.ok()),

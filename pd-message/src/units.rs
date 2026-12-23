@@ -15,6 +15,12 @@ pub struct Milliwatts(pub u32);
 impl Millivolts {
     /// Power drawn at `current` for this voltage.
     pub const fn power(self, current: Milliamps) -> Milliwatts {
-        Milliwatts((self.0 as u64 * current.0 as u64 / 1000) as u32)
+        // In three parts, because the product may not fit and small cores divide
+        // 64 bits in software.
+        let (volts, rest) = (self.0 / 1000, self.0 % 1000);
+        let power = (volts.wrapping_mul(current.0))
+            .wrapping_add(rest * (current.0 / 1000))
+            .wrapping_add(rest * (current.0 % 1000) / 1000);
+        Milliwatts(power)
     }
 }

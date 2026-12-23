@@ -512,7 +512,7 @@ fn every_standard_offer_is_consistent() {
         assert_eq!((checked.spr, checked.epr), (offer.spr, offer.epr));
         // Table 6.29: rounding never makes the offer look smaller than it is.
         let watts = rating.present.0 / 1_000;
-        assert_eq!(reported(&offer.spr) / 1_000_000, u64::from(watts.min(100)));
+        assert_eq!(reported(&offer.spr) / 1_000_000, watts.min(100));
         for guaranteed in [500, rating.present.0] {
             let config = config(rating.maximum.0, guaranteed);
             assert!(config.permits(&offer), "{rating:?} {guaranteed}");

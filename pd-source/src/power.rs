@@ -123,9 +123,8 @@ impl Prog {
     }
 
     /// The most current that `power` in µW allows, before rounding to 50 mA.
-    fn current(&self, power: u64) -> Milliamps {
-        let current = power / u64::from(self.level.voltage.0);
-        Milliamps(u32::try_from(current).unwrap_or(u32::MAX))
+    fn current(&self, power: u32) -> Milliamps {
+        Milliamps(power / self.level.voltage.0)
     }
 }
 
@@ -142,10 +141,11 @@ fn fixed(words: &[u32]) -> impl Iterator<Item = SourceFixed> + '_ {
 }
 
 /// Port Reported PDP in µW, before rounding: the largest power of a fixed
-/// supply (Table 6.29).
-fn reported(words: &[u32]) -> u64 {
+/// supply (Table 6.29). It fits: both fields have ten bits, for at most 51.15 V and
+/// 10.23 A.
+fn reported(words: &[u32]) -> u32 {
     fixed(words)
-        .map(|p| microwatts(p.voltage(), p.max_current()))
+        .map(|p| p.voltage().0 * p.max_current().0)
         .max()
         .unwrap_or(0)
 }
@@ -356,7 +356,7 @@ impl Offer {
         };
         // Rounding a current up adds less than half a watt.
         let power = reported(&offer.spr).max(reported(&offer.epr)) / 1_000;
-        let power = u32::try_from(power).unwrap_or(u32::MAX).max(avs);
+        let power = power.max(avs);
         offer.present = Milliwatts(power / PDP_STEP_MW * PDP_STEP_MW);
         Some(offer)
     }
@@ -908,12 +908,7 @@ impl Advertisement {
 
     /// Port Reported PDP (Table 6.29), in whole watts.
     pub fn reported_pdp(&self) -> Milliwatts {
-        let watts = reported(self.words()) / 1_000_000;
-        Milliwatts(
-            u32::try_from(watts)
-                .unwrap_or(u32::MAX)
-                .saturating_mul(1_000),
-        )
+        Milliwatts(reported(self.words()) / 1_000_000 * 1_000)
     }
 }
 

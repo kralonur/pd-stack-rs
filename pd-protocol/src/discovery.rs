@@ -403,6 +403,10 @@ impl<P: Phy, H: Host> Exchange<'_, '_, P, H> {
         mut timeout: Duration,
         mode: TxMode,
     ) -> Result<Option<Packet>, Fault> {
+        // The compiler leaves out what only a VCONN Source needs.
+        if !P::VCONN_SWAP {
+            return Err(Fault::CableProtocol);
+        }
         match self.link.send_cable(plug, tx, mode).await {
             Err(Fault::Timeout) => return Ok(None),
             sent => sent?,

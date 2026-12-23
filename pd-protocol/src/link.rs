@@ -1038,6 +1038,10 @@ impl<'a, P: Phy> Link<'a, P> {
         tx: CableTx<'_>,
         mode: TxMode,
     ) -> Result<(), Fault> {
+        // As in `Exchange::ask_plug`.
+        if !P::VCONN_SWAP {
+            return Err(Fault::CableProtocol);
+        }
         self.limit_cable();
         let cable = self.cable.as_mut().ok_or(Fault::CableProtocol)?;
         // The next exchange gives up on an answer that is still due.

@@ -1649,6 +1649,24 @@ fn legacy_pps_advertisements_do_not_lower_the_sink_voltage_floor() {
         let exact = caps.request(pos, Demand::Pps(Mv(mv), Ma(2_000)), false);
         assert_eq!(exact.is_some(), mv >= 5_000);
         assert_eq!(caps.request_up_to(pos, Mv(mv), Ma(2_000), false), exact);
+        // Only on request, and never below what the source offers.
+        let legacy = caps.request(pos, Demand::LegacyPps(Mv(mv), Ma(2_000)), false);
+        assert_eq!(legacy.unwrap().voltage(), Some(Mv(mv)));
+    }
+    let below = Demand::LegacyPps(Mv(3_280), Ma(2_000));
+    assert_eq!(caps.request(pos, below, false), None);
+    let modern = offers(&[fixed, Pps::new(Mv(5_000), Mv(11_000), Ma(3_000)).0]);
+    let low = Demand::LegacyPps(Mv(4_000), Ma(2_000));
+    assert_eq!(modern.request(pos, low, false), None);
+    // PD 3.0 also had a 5.9 V range.
+    let short = offers(&[fixed, Pps::new(Mv(3_300), Mv(5_900), Ma(3_000)).0]);
+    assert_eq!(
+        short.request(pos, Demand::Pps(Mv(5_000), Ma(2_000)), false),
+        None
+    );
+    for (mv, offered) in [(5_000, true), (5_900, true), (5_920, false)] {
+        let demand = Demand::LegacyPps(Mv(mv), Ma(2_000));
+        assert_eq!(short.request(pos, demand, false).is_some(), offered);
     }
     // A different out-of-spec minimum is not a legacy offer (Table 6.13).
     let invalid = offers(&[fixed, Pps::new(Mv(4_500), Mv(11_000), Ma(3_000)).0]);

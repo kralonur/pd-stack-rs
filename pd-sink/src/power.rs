@@ -37,7 +37,8 @@ const PPS_SMALL_STEP: Millivolts = Millivolts(500);
 const STANDBY_CURRENT: Milliamps = Milliamps(500);
 const LEGACY_STANDBY_POWER: Milliwatts = Milliwatts(2_500);
 /// The deprecated 3.3 V source minimum is still recognizable (Table 6.13).
-/// New sink requests are limited to 5 V and up (Table 6.14).
+/// New sink requests are limited to 5 V and up (Table 6.14), unless the
+/// application insists with [`Demand::LegacyPps`].
 const LEGACY_PPS_MIN: Millivolts = Millivolts(3_300);
 /// Permitted PPS maximum voltages in mV (Table 6.13).
 const PPS_MAXIMA: [u32; 3] = [11_000, 16_000, 21_000];
@@ -241,6 +242,10 @@ pub enum Demand {
     Variable(Milliamps),
     Battery(Milliwatts),
     Pps(Millivolts, Milliamps),
+    /// Like [`Self::Pps`], but takes the range of an older source as it is: below
+    /// 5 V, or up to a maximum that PD 3.3 does not know, such as 5.9 V. A new
+    /// sink should not depend on that (Tables 6.13–14).
+    LegacyPps(Millivolts, Milliamps),
     Avs(Millivolts, Milliamps),
 }
 
@@ -595,13 +600,15 @@ impl Capabilities {
                 let rdo = Rdo::battery(position, w, flags);
                 (rdo.battery_power() == w).then_some(rdo)?
             }
-            (SourcePdo::Pps(p), Demand::Pps(v, i))
+            (SourcePdo::Pps(p), Demand::Pps(v, i) | Demand::LegacyPps(v, i))
                 if rev3
                     && !position.is_epr()
                     && p.is_valid()
-                    && matches!(p.min_voltage(), LEGACY_PPS_MIN | DEFAULT_VOLTAGE)
-                    && PPS_MAXIMA.contains(&p.max_voltage().0)
-                    && v >= DEFAULT_VOLTAGE
+                    && valid_range(p.min_voltage(), p.max_voltage())
+                    && (matches!(demand, Demand::LegacyPps(..))
+                        || matches!(p.min_voltage(), LEGACY_PPS_MIN | DEFAULT_VOLTAGE)
+                            && PPS_MAXIMA.contains(&p.max_voltage().0)
+                            && v >= DEFAULT_VOLTAGE)
                     && (p.min_voltage()..=p.max_voltage()).contains(&v)
                     && (PPS_MIN_CURRENT..=p.max_current()).contains(&i)
                     && within_power(v, i, self.max_pdp) =>
@@ -660,7 +667,8 @@ impl Capabilities {
             SourcePdo::Fixed(_) => Demand::Fixed(rdo.fixed_current()),
             SourcePdo::Variable(_) => Demand::Variable(rdo.fixed_current()),
             SourcePdo::Battery(_) => Demand::Battery(rdo.battery_power()),
-            SourcePdo::Pps(_) => Demand::Pps(rdo.pps_voltage(), rdo.apdo_current()),
+            // Whoever built the request has decided about voltages below 5 V.
+            SourcePdo::Pps(_) => Demand::LegacyPps(rdo.pps_voltage(), rdo.apdo_current()),
             SourcePdo::SprAvs(_) | SourcePdo::EprAvs(_) => {
                 Demand::Avs(rdo.avs_voltage(), rdo.apdo_current())
             }
